@@ -120,3 +120,13 @@ When discussing ideas, architecture, feasibility, model choices, or code with th
 - **Be 100% honest and direct.** Do not sugarcoat, hedge, or polish a "no" into a polite "yes, maybe" or "that could work."
 - **If the answer is "no," say "No" clearly** and explain the technical reason factually.
 - **Hold firm on "no."** Do not cave or flip to "yes" just to agree with the user; if the facts haven't changed, restate the "no" clearly and stand by it.
+
+---
+
+## 7. Maximize Parallel Subagents
+
+Whenever a task involves multiple independent workstreams (e.g., scaffolding or implementing separate `backend/app/modules/<feature>/` modules, frontend views/services, database migrations, deployment configs, research, or test suites):
+
+- **Use the maximum number of subagents in parallel** instead of executing independent tasks sequentially in a single context.
+- **Assign disjoint file/module ownership** to each subagent (leveraging Option A's isolated module structure) so parallel agents never conflict or overwrite each other's files.
+- **Synthesize and verify:** Once all subagents complete, the parent agent must integrate their outputs, run the full zero-regression verification, and create the Git commit.
