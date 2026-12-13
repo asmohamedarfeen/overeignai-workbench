@@ -5,13 +5,14 @@ from __future__ import annotations
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 
 from app.modules.vision_ocr.schemas.ocr_schema import (
     EmbedRequest,
     EmbedResponse,
     OCRResponse,
+    VisionAnalyzeResponse,
 )
 from app.modules.vision_ocr.service.embed_service import (
     EmbeddingService,
@@ -20,6 +21,10 @@ from app.modules.vision_ocr.service.embed_service import (
 from app.modules.vision_ocr.service.ocr_service import (
     OCRService,
     get_ocr_service,
+)
+from app.modules.vision_ocr.service.vision_service import (
+    VisionService,
+    get_vision_service,
 )
 
 router = APIRouter(prefix="/api/v1/ocr", tags=["vision_ocr"])
@@ -70,4 +75,38 @@ async def generate_embeddings(
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Local embedding service unavailable",
+        ) from exc
+
+
+@router.post("/analyze", response_model=VisionAnalyzeResponse)
+async def analyze_image(
+    file: Annotated[UploadFile, File(...)],
+    vision_service: Annotated[VisionService, Depends(get_vision_service)],
+    prompt: Annotated[str, Form()] = "Analyze this image and extract key information.",
+) -> VisionAnalyzeResponse:
+    """Analyze an uploaded image with a prompt using local Qwen2.5-VL via Ollama."""
+    data = await file.read()
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty",
+        )
+
+    filename = file.filename or "upload.png"
+    try:
+        return await vision_service.analyze_image(
+            image_bytes=data,
+            prompt=prompt,
+            filename=filename,
+            content_type=file.content_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Local vision service unavailable",
         ) from exc

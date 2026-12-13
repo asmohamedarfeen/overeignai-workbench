@@ -68,3 +68,16 @@ models:
       - coding
       - debugging
       - refactoring
+
+  - id: "qwen2.5vl:7b"
+    role: "vision_specialist"
+    description: "On-demand vision-language specialist for diagram analysis, image OCR, and inspection photos"
+    provider: "ollama"
+    quantization: "Q4_K_M"
+    ram_gb: 6.0
+    resident: false
+    capabilities:
+      - vision
+      - diagram_analysis
+      - image_ocr
+      - inspection_photo

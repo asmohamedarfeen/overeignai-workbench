@@ -31,3 +31,11 @@ class EmbedResponse(BaseModel):
     model: str
     dimensions: int
     embeddings: list[list[float]]
+
+
+class VisionAnalyzeResponse(BaseModel):
+    """Response payload returned by local vision-language image analysis."""
+
+    model: str
+    analysis: str
+    image_filename: str

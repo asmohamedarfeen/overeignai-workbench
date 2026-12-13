@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -13,16 +14,26 @@ from app.core.config import get_settings
 from app.core.egress_monitor import get_egress_monitor
 from app.core.logging import get_logger
 from app.modules.audit.service.audit_service import get_audit_service
+from app.modules.documents.schemas.document_schema import (
+    DocumentSection,
+    GenerateDocumentRequest,
+)
+from app.modules.documents.service.document_service import get_document_service
 from app.modules.planner.schemas.planner_schema import (
     PlanStep,
     StepEvent,
     TaskRequest,
     TaskResult,
 )
+from app.modules.rag.schemas.rag_schema import SearchRequest
+from app.modules.rag.service.rag_service import get_rag_service
 from app.modules.router.schemas.router_schema import RouteDecision, RouteRequest, TaskType
 from app.modules.router.service.router_service import get_router_service
+from app.modules.sandbox.schemas.sandbox_schema import SandboxExecRequest
+from app.modules.sandbox.service.sandbox_service import get_sandbox_service
 from app.modules.vision_ocr.service.embed_service import get_embedding_service
 from app.modules.vision_ocr.service.ocr_service import get_ocr_service
+from app.modules.vision_ocr.service.vision_service import get_vision_service
 
 try:
     from pydantic_ai import Agent
@@ -67,6 +78,59 @@ async def embed_text_tool(
         "dimensions": embed_response.dimensions,
         "count": len(embed_response.embeddings),
     }
+
+
+async def vision_analyze_tool(
+    file_path: str,
+    prompt: str = "Analyze this engineering image, scan, or diagram.",
+) -> str:
+    """Analyze a local image or diagram using Qwen2.5-VL."""
+    path = Path(file_path)
+    data = await asyncio.to_thread(path.read_bytes)
+    response = await get_vision_service().analyze_image(
+        image_bytes=data,
+        prompt=prompt,
+        filename=path.name,
+    )
+    return response.analysis
+
+
+async def rag_search_tool(query: str, top_k: int = 5) -> list[dict[str, Any]]:
+    """Search the local hybrid RAG knowledge base (FAISS + BM25)."""
+    response = await get_rag_service().search(SearchRequest(query=query, top_k=top_k))
+    return [hit.model_dump() for hit in response.hits]
+
+
+async def sandbox_exec_tool(
+    code: str,
+    language: str = "python",
+    timeout_seconds: int = 15,
+) -> dict[str, Any]:
+    """Execute Python or bash code in an isolated Docker --network=none sandbox."""
+    lang = "bash" if language == "bash" else "python"
+    result = await asyncio.to_thread(
+        get_sandbox_service().execute,
+        SandboxExecRequest(code=code, language=lang, timeout_seconds=timeout_seconds),
+    )
+    return result.model_dump()
+
+
+async def generate_document_tool(
+    title: str,
+    format: str,
+    sections: list[dict[str, Any]],
+    filename: str | None = None,
+) -> dict[str, Any]:
+    """Generate a local enterprise deliverable (docx, pptx, xlsx, md, json)."""
+    parsed_sections = [DocumentSection.model_validate(sec) for sec in sections]
+    req = GenerateDocumentRequest(
+        title=title,
+        format=format,  # type: ignore[arg-type]
+        sections=parsed_sections,
+        filename=filename,
+    )
+    result = await asyncio.to_thread(get_document_service().generate, req)
+    return result.model_dump()
 
 
 def _build_openai_model(model_id: str, base_url: str) -> Any:
@@ -177,6 +241,9 @@ class StateLoop:
             text = await ocr_extract_tool(ctx.request.file_path)
             ctx.extracted_text = text
             return text
+
+        if decision.task_type == "vision" and ctx.request.file_path:
+            return await vision_analyze_tool(ctx.request.file_path, prompt)
 
         if decision.task_type == "embeddings":
             result = await embed_text_tool([prompt], model=decision.model_id)
@@ -361,6 +428,10 @@ class WorkbenchHarness:
         if hasattr(agent, "tool_plain"):
             agent.tool_plain(ocr_extract_tool)
             agent.tool_plain(embed_text_tool)
+            agent.tool_plain(vision_analyze_tool)
+            agent.tool_plain(rag_search_tool)
+            agent.tool_plain(sandbox_exec_tool)
+            agent.tool_plain(generate_document_tool)
 
         self._agents[model_id] = agent
         return agent

@@ -27,7 +27,7 @@ _TASK_MODEL_PREFERENCES: dict[TaskType, tuple[str, ...]] = {
     "planning": ("qwen3:8b", "qwen3:4b"),
     "coding": ("qwen2.5-coder:14b", "qwen2.5-coder:7b"),
     "ocr": ("paddleocr",),
-    "vision": ("qwen2.5-vl:7b", "paddleocr", "qwen3:8b"),
+    "vision": ("qwen2.5vl:7b", "paddleocr", "qwen3:8b"),
     "embeddings": ("nomic-embed-text",),
 }
 

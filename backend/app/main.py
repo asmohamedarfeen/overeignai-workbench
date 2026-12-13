@@ -18,8 +18,11 @@ for _path in (str(_BACKEND_DIR), str(_REPO_ROOT)):
 from app.core.config import get_settings  # noqa: E402
 from app.core.egress_monitor import get_egress_monitor  # noqa: E402
 from app.modules.audit.api.routes import router as audit_router  # noqa: E402
+from app.modules.documents.api.routes import router as documents_router  # noqa: E402
 from app.modules.planner.api.routes import router as planner_router  # noqa: E402
+from app.modules.rag.api.routes import router as rag_router  # noqa: E402
 from app.modules.router.api.routes import router as router_module_router  # noqa: E402
+from app.modules.sandbox.api.routes import router as sandbox_router  # noqa: E402
 from app.modules.vision_ocr.api.routes import router as vision_ocr_router  # noqa: E402
 
 settings = get_settings()
@@ -33,6 +36,9 @@ app = FastAPI(
 app.include_router(audit_router)
 app.include_router(router_module_router)
 app.include_router(vision_ocr_router)
+app.include_router(rag_router)
+app.include_router(sandbox_router)
+app.include_router(documents_router)
 app.include_router(planner_router)
 
 
