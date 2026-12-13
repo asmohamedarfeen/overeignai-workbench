@@ -1,0 +1,70 @@
+# SovereignAI Workbench — Local Model Registry
+# Target Hardware: Apple Silicon Mac (24 GB Unified Memory)
+# Memory Budget: Keep resident + active on-demand models within ~14-16 GB total
+# All inference traffic stays local at http://127.0.0.1:11434/v1
+
+runtime:
+  provider: ollama
+  base_url: "http://127.0.0.1:11434/v1"
+  max_loaded_models: 2
+  memory_budget_gb: 16.0
+
+models:
+  - id: "qwen3:4b"
+    role: "router_planner"
+    description: "Lightweight resident model for intent classification, planning, and fast routing"
+    provider: "ollama"
+    quantization: "Q4_K_M"
+    ram_gb: 2.6
+    resident: true
+    capabilities:
+      - routing
+      - planning
+      - general
+      - tool_calling
+
+  - id: "nomic-embed-text"
+    role: "embeddings"
+    description: "Resident local embedding model for hybrid RAG (FAISS + BM25)"
+    provider: "ollama"
+    quantization: "F16"
+    ram_gb: 0.3
+    resident: true
+    capabilities:
+      - embeddings
+
+  - id: "paddleocr"
+    role: "ocr"
+    description: "Resident local OCR engine (PaddleOCR PP-OCRv4)"
+    provider: "local_paddle"
+    quantization: "fp32"
+    ram_gb: 0.4
+    resident: true
+    capabilities:
+      - ocr
+      - document_layout
+
+  - id: "qwen3:8b"
+    role: "general_reasoning"
+    description: "On-demand mid-size model for deeper reasoning and synthesis"
+    provider: "ollama"
+    quantization: "Q4_K_M"
+    ram_gb: 5.2
+    resident: false
+    capabilities:
+      - reasoning
+      - summarization
+      - general
+      - tool_calling
+
+  - id: "qwen2.5-coder:14b"
+    role: "coding_specialist"
+    description: "On-demand coding specialist for code generation, refactoring, and debugging"
+    provider: "ollama"
+    quantization: "Q4_K_M"
+    ram_gb: 9.0
+    resident: false
+    capabilities:
+      - coding
+      - debugging
+      - refactoring
