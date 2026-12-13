@@ -42,9 +42,7 @@ class EgressMonitor:
                         "allowed": False,
                     }
                 )
-            raise ValueError(
-                f"External egress is prohibited in SovereignAI Workbench: {url}"
-            )
+            raise ValueError(f"External egress is prohibited in SovereignAI Workbench: {url}")
 
     def record_local_call(self, target: str) -> None:
         """Record a verified local loopback call for telemetry."""

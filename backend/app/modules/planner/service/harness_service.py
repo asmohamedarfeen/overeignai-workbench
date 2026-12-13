@@ -335,9 +335,7 @@ class StateLoop:
                 ctx.status = "failed"
                 output = f"Step execution error: {exc}"
                 ctx.last_output = output
-                _logger.warning(
-                    f"Step {step_number} failed for task {ctx.task_id}: {exc}"
-                )
+                _logger.warning(f"Step {step_number} failed for task {ctx.task_id}: {exc}")
 
             plan_step = PlanStep(
                 step_number=step_number,

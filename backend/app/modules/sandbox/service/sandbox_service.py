@@ -17,9 +17,7 @@ from app.modules.sandbox.schemas.sandbox_schema import (
 _logger = get_logger(__name__)
 
 _DEFAULT_IMAGE = "python:3.12-slim"
-_UNAVAILABLE_STDERR = (
-    "Docker daemon is not running; isolated sandbox execution unavailable."
-)
+_UNAVAILABLE_STDERR = "Docker daemon is not running; isolated sandbox execution unavailable."
 _LANGUAGE_COMMANDS: dict[str, list[str]] = {
     "python": ["python", "-c"],
     "bash": ["/bin/bash", "-c"],

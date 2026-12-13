@@ -27,9 +27,7 @@ def _parse_ocr_result(raw_result: Any) -> list[OCRTextBlock]:
 
         # PaddleOCR v3 dict/object format: {"rec_texts": [...], "rec_scores": [...]}
         rec_texts = (
-            entry.get("rec_texts")
-            if isinstance(entry, dict)
-            else getattr(entry, "rec_texts", None)
+            entry.get("rec_texts") if isinstance(entry, dict) else getattr(entry, "rec_texts", None)
         )
         if rec_texts is not None:
             rec_scores = (

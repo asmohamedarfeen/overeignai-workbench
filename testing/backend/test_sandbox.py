@@ -66,9 +66,7 @@ def test_sandbox_execute_endpoint(client: TestClient) -> None:
     """POST /api/v1/sandbox/execute returns structured SandboxExecResult."""
     mock_container = MagicMock()
     mock_container.wait.return_value = {"StatusCode": 0}
-    mock_container.logs.side_effect = lambda stdout=True, stderr=False: (
-        b"42\n" if stdout else b""
-    )
+    mock_container.logs.side_effect = lambda stdout=True, stderr=False: b"42\n" if stdout else b""
 
     mock_client = MagicMock()
     mock_client.ping.return_value = True

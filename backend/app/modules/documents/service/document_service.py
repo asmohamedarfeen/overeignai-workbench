@@ -266,9 +266,7 @@ class DocumentGeneratorService:
             "| " + " | ".join(separator) + " |",
         ]
         for row in normalized[1:]:
-            table_lines.append(
-                "| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |"
-            )
+            table_lines.append("| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |")
         table_lines.append("")
         return table_lines
 
