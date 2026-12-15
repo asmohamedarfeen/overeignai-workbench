@@ -84,3 +84,24 @@ def test_sandbox_execute_endpoint(client: TestClient) -> None:
     assert payload["exit_code"] == 0
     assert "42" in payload["stdout"]
     assert payload["network_mode"] == "none"
+    assert payload["image_cleaned"] is False
+    mock_client.images.remove.assert_not_called()
+
+
+def test_sandbox_cleanup_image_when_requested() -> None:
+    """SandboxService removes the base image when cleanup_image=True."""
+    mock_container = MagicMock()
+    mock_container.wait.return_value = {"StatusCode": 0}
+    mock_container.logs.side_effect = lambda stdout=True, stderr=False: b"ok\n" if stdout else b""
+
+    mock_client = MagicMock()
+    mock_client.ping.return_value = True
+    mock_client.containers.run.return_value = mock_container
+
+    service = SandboxService(client_factory=lambda: mock_client)
+    result = service.execute(SandboxExecRequest(code="print('ok')", cleanup_image=True))
+
+    assert result.status == "completed"
+    assert result.image_cleaned is True
+    mock_container.remove.assert_called_once_with(force=True)
+    mock_client.images.remove.assert_called_once_with("python:3.12-slim", force=True)

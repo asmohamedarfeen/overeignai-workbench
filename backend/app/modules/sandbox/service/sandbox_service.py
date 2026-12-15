@@ -111,6 +111,8 @@ class SandboxService:
             result = self._handle_execution_error(exc, container, req, duration_ms)
         finally:
             self._cleanup_container(container)
+            if req.cleanup_image:
+                result.image_cleaned = self._cleanup_image(client)
 
         self._audit_execution(req, result)
         return result
@@ -197,6 +199,15 @@ class SandboxService:
             container.remove(force=True)
         except Exception as exc:
             _logger.debug(f"Container removal skipped during cleanup: {exc}")
+
+    def _cleanup_image(self, client: Any) -> bool:
+        """Optionally remove the sandbox base image when requested by the caller."""
+        try:
+            client.images.remove(self._image, force=True)
+            return True
+        except Exception as exc:
+            _logger.warning(f"Sandbox image removal failed for '{self._image}': {exc}")
+            return False
 
     def _audit_execution(
         self,

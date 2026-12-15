@@ -159,6 +159,7 @@ export interface SandboxExecRequest {
   language?: SandboxLanguage;
   timeout_seconds?: number;
   memory_limit?: string;
+  cleanup_image?: boolean;
 }
 
 /** Result returned from an isolated sandbox execution. */
@@ -169,6 +170,7 @@ export interface SandboxExecResult {
   stderr: string;
   network_mode: string;
   duration_ms: number;
+  image_cleaned?: boolean;
 }
 
 /** Supported deliverable document formats. */

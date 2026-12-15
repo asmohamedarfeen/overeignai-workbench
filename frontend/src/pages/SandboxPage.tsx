@@ -81,6 +81,7 @@ function getStatusBadge(status: SandboxExecResult["status"]) {
 export function SandboxPage() {
   const [language, setLanguage] = useState<SandboxLanguage>(PRESET_TESTS[0].language);
   const [code, setCode] = useState<string>(PRESET_TESTS[0].code);
+  const [cleanupImage, setCleanupImage] = useState(false);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<SandboxExecResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -94,6 +95,7 @@ export function SandboxPage() {
         code: targetCode,
         language: targetLanguage,
         timeout_seconds: 15,
+        cleanup_image: cleanupImage,
       });
       setResult(res);
     } catch (err) {
@@ -195,10 +197,21 @@ export function SandboxPage() {
             className="w-full rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
           />
 
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-[11px] text-slate-500">
-              Timeout: 15s · Ephemeral container · Zero external network
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="text-[11px] text-slate-500">
+                Timeout: 15s · Ephemeral container (auto-deleted) · Zero external network
+              </span>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={cleanupImage}
+                  onChange={(e) => setCleanupImage(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-700 bg-slate-950 text-cyan-500 focus:ring-cyan-500"
+                />
+                Auto-delete image after run
+              </label>
+            </div>
             <button
               type="submit"
               disabled={running || !code.trim()}
@@ -247,6 +260,9 @@ export function SandboxPage() {
                     {formatDurationMs(result.duration_ms)}
                   </strong>
                 </span>
+                {result.image_cleaned && (
+                  <span className="text-amber-300">image_cleaned: true</span>
+                )}
               </div>
             </div>
 

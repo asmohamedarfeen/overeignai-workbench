@@ -28,6 +28,10 @@ class SandboxExecRequest(BaseModel):
         pattern=r"^\d+[bBkKmMgG]?$",
         description="Container memory limit (e.g., '512m', '1g').",
     )
+    cleanup_image: bool = Field(
+        default=False,
+        description="If true, also remove the sandbox base image after container cleanup.",
+    )
 
 
 class SandboxExecResult(BaseModel):
@@ -38,4 +42,6 @@ class SandboxExecResult(BaseModel):
     stdout: str
     stderr: str
     network_mode: str = "none"
+    duration_ms: int = 0
+    image_cleaned: bool = False
     duration_ms: int
