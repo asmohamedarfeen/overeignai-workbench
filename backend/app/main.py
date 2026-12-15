@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 # Ensure both `app.*` (backend/) and `backend.app.*` (repo root) imports resolve cleanly.
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -31,6 +32,19 @@ app = FastAPI(
     title=settings.app_name,
     version="0.1.0",
     description="Air-gapped multi-agent enterprise AI workbench running 100% locally.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:4173",
+        "http://localhost:4173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 app.include_router(audit_router)
