@@ -1,8 +1,15 @@
 """Request, step, event, and result schemas for the Workbench planner harness."""
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+
+class ChatMessage(BaseModel):
+    """Single conversation turn in multi-turn planner history."""
+
+    role: Literal["user", "assistant"] = Field(..., description="Message speaker role.")
+    content: str = Field(..., description="Message text content.")
 
 
 class TaskRequest(BaseModel):
@@ -18,6 +25,10 @@ class TaskRequest(BaseModel):
         ge=1,
         le=20,
         description="Maximum number of StateLoop iterations allowed.",
+    )
+    history: list[ChatMessage] = Field(
+        default_factory=list,
+        description="Optional prior conversation turns for multi-turn context.",
     )
 
 

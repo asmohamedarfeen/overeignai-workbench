@@ -57,7 +57,14 @@ _logger = get_logger(__name__)
 
 _SYSTEM_PROMPT = (
     "You are SovereignAI Workbench, an air-gapped enterprise AI assistant. "
-    "Execute the requested step concisely, accurately, and using only local tools and models."
+    "Execute the requested step concisely, accurately, and using only local tools and models.\n\n"
+    "You have the following active local tools—use them whenever relevant:\n"
+    "- rag_search_tool: Search the internal Knowledge Base, SOPs, and engineering manuals.\n"
+    "- sandbox_exec_tool: Run and verify Python or bash code in the isolated "
+    "--network=none sandbox.\n"
+    "- ocr_extract_tool: Extract text from scanned documents, PDFs, or images.\n"
+    "- vision_analyze_tool: Analyze diagrams, P&IDs, schematics, or photos.\n"
+    "- generate_document_tool: Create downloadable .docx, .pptx, .xlsx, .md, or .json deliverables."
 )
 
 
@@ -187,14 +194,22 @@ class StateLoop:
                 True,
             )
 
+        history_block = ""
+        if ctx.request.history:
+            recent = ctx.request.history[-6:]
+            formatted = "\n".join(f"{msg.role.capitalize()}: {msg.content}" for msg in recent)
+            history_block = f"Recent conversation:\n{formatted}\n\n"
+
         if ctx.extracted_text is not None:
             prompt = (
+                f"{history_block}"
                 f"User request: {ctx.request.prompt}\n\n"
                 f"Extracted document text:\n{ctx.extracted_text}"
             )
             return ("synthesize_with_context", prompt, None, False)
 
-        return ("execute_task", ctx.request.prompt, None, False)
+        prompt = f"{history_block}{ctx.request.prompt}" if history_block else ctx.request.prompt
+        return ("execute_task", prompt, None, False)
 
     def route_step(
         self,

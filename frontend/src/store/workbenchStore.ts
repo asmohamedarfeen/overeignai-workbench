@@ -6,14 +6,44 @@ import {
   useReducer,
   type ReactNode,
 } from "react";
+import { getSovereignty } from "../services/auditService";
+import { getHealth, listModels } from "../services/workbenchService";
 import type {
+  ConversationThread,
   HealthResponse,
   ModelInfo,
   PlanStep,
   SovereigntyStatus,
   StepEvent,
   TaskResult,
+  ThreadMessage,
 } from "../types/api";
+
+const DEFAULT_THREAD_TITLE = "New Session";
+
+function generateThreadId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `thread-${crypto.randomUUID()}`;
+  }
+  return `thread-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function createEmptyThread(id = generateThreadId()): ConversationThread {
+  return {
+    id,
+    title: DEFAULT_THREAD_TITLE,
+    messages: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function deriveThreadTitle(content: string): string {
+  const normalized = content.trim().replace(/\s+/g, " ");
+  if (!normalized) {
+    return DEFAULT_THREAD_TITLE;
+  }
+  return normalized.length > 48 ? `${normalized.slice(0, 45)}...` : normalized;
+}
 
 export interface WorkbenchState {
   models: ModelInfo[];
@@ -25,7 +55,11 @@ export interface WorkbenchState {
   steps: PlanStep[];
   result: TaskResult | null;
   error: string | null;
+  threads: ConversationThread[];
+  activeThreadId: string;
 }
+
+const defaultThread = createEmptyThread("thread-default");
 
 const initialState: WorkbenchState = {
   models: [],
@@ -37,7 +71,11 @@ const initialState: WorkbenchState = {
   steps: [],
   result: null,
   error: null,
+  threads: [defaultThread],
+  activeThreadId: defaultThread.id,
 };
+
+type ThreadMessagePatch = Partial<Omit<ThreadMessage, "id" | "role">>;
 
 type WorkbenchAction =
   | { type: "SET_MODELS"; payload: ModelInfo[] }
@@ -47,7 +85,14 @@ type WorkbenchAction =
   | { type: "STREAM_EVENT"; payload: StepEvent }
   | { type: "STREAM_COMPLETE"; payload?: TaskResult | null }
   | { type: "STREAM_ERROR"; payload: string }
-  | { type: "RESET_TASK" };
+  | { type: "RESET_TASK" }
+  | { type: "CREATE_THREAD"; payload: ConversationThread }
+  | { type: "SELECT_THREAD"; payload: string }
+  | { type: "APPEND_MESSAGE"; payload: { threadId: string; message: ThreadMessage } }
+  | {
+      type: "UPDATE_LAST_ASSISTANT_MESSAGE";
+      payload: { threadId: string; patch: ThreadMessagePatch };
+    };
 
 function isPlanStep(value: unknown): value is PlanStep {
   if (value === null || typeof value !== "object") {
@@ -142,6 +187,69 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
         result: null,
         error: null,
       };
+    case "CREATE_THREAD":
+      return {
+        ...state,
+        threads: [action.payload, ...state.threads],
+        activeThreadId: action.payload.id,
+      };
+    case "SELECT_THREAD": {
+      const exists = state.threads.some((thread) => thread.id === action.payload);
+      if (!exists) {
+        return state;
+      }
+      return {
+        ...state,
+        activeThreadId: action.payload,
+      };
+    }
+    case "APPEND_MESSAGE": {
+      const { threadId, message } = action.payload;
+      return {
+        ...state,
+        threads: state.threads.map((thread) => {
+          if (thread.id !== threadId) {
+            return thread;
+          }
+          const shouldRename =
+            thread.title === DEFAULT_THREAD_TITLE &&
+            message.role === "user" &&
+            message.content.trim().length > 0;
+          return {
+            ...thread,
+            title: shouldRename ? deriveThreadTitle(message.content) : thread.title,
+            messages: [...thread.messages, message],
+            updatedAt: message.createdAt || new Date().toISOString(),
+          };
+        }),
+      };
+    }
+    case "UPDATE_LAST_ASSISTANT_MESSAGE": {
+      const { threadId, patch } = action.payload;
+      return {
+        ...state,
+        threads: state.threads.map((thread) => {
+          if (thread.id !== threadId) {
+            return thread;
+          }
+          const nextMessages = [...thread.messages];
+          for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+            if (nextMessages[i].role === "assistant") {
+              nextMessages[i] = {
+                ...nextMessages[i],
+                ...patch,
+              };
+              return {
+                ...thread,
+                messages: nextMessages,
+                updatedAt: new Date().toISOString(),
+              };
+            }
+          }
+          return thread;
+        }),
+      };
+    }
     default:
       return state;
   }
@@ -152,11 +260,19 @@ export interface WorkbenchContextValue {
   setModels: (models: ModelInfo[]) => void;
   setHealth: (health: HealthResponse | null) => void;
   setSovereignty: (sovereignty: SovereigntyStatus | null) => void;
+  refreshTelemetry: () => Promise<void>;
   beginStream: () => void;
   pushEvent: (event: StepEvent) => void;
   completeStream: (result?: TaskResult | null) => void;
   failStream: (message: string) => void;
   resetTask: () => void;
+  createThread: () => string;
+  selectThread: (id: string) => void;
+  appendMessage: (threadId: string, message: ThreadMessage) => void;
+  updateLastAssistantMessage: (
+    threadId: string,
+    patch: ThreadMessagePatch,
+  ) => void;
 }
 
 const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
@@ -197,16 +313,62 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     dispatch({ type: "RESET_TASK" });
   }, []);
 
+  const refreshTelemetry = useCallback(async () => {
+    const [healthRes, sovereigntyRes, modelsRes] = await Promise.allSettled([
+      getHealth(),
+      getSovereignty(),
+      listModels(),
+    ]);
+    if (healthRes.status === "fulfilled") {
+      dispatch({ type: "SET_HEALTH", payload: healthRes.value });
+    }
+    if (sovereigntyRes.status === "fulfilled") {
+      dispatch({ type: "SET_SOVEREIGNTY", payload: sovereigntyRes.value });
+    }
+    if (modelsRes.status === "fulfilled") {
+      dispatch({ type: "SET_MODELS", payload: modelsRes.value });
+    }
+  }, []);
+
+  const createThread = useCallback(() => {
+    const thread = createEmptyThread();
+    dispatch({ type: "CREATE_THREAD", payload: thread });
+    return thread.id;
+  }, []);
+
+  const selectThread = useCallback((id: string) => {
+    dispatch({ type: "SELECT_THREAD", payload: id });
+  }, []);
+
+  const appendMessage = useCallback((threadId: string, message: ThreadMessage) => {
+    dispatch({ type: "APPEND_MESSAGE", payload: { threadId, message } });
+  }, []);
+
+  const updateLastAssistantMessage = useCallback(
+    (threadId: string, patch: ThreadMessagePatch) => {
+      dispatch({
+        type: "UPDATE_LAST_ASSISTANT_MESSAGE",
+        payload: { threadId, patch },
+      });
+    },
+    [],
+  );
+
   const value: WorkbenchContextValue = {
     state,
     setModels,
     setHealth,
     setSovereignty,
+    refreshTelemetry,
     beginStream,
     pushEvent,
     completeStream,
     failStream,
     resetTask,
+    createThread,
+    selectThread,
+    appendMessage,
+    updateLastAssistantMessage,
   };
 
   return createElement(WorkbenchContext.Provider, { value }, children);

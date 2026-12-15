@@ -35,11 +35,38 @@ export interface RouteDecision {
   num_ctx: number;
 }
 
+/** Lightweight conversation turn sent as history context to the task runner. */
+export interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
 /** Input payload for executing a multi-step local agent task. */
 export interface TaskRequest {
   prompt: string;
   file_path?: string | null;
   max_steps?: number;
+  history?: ChatMessage[];
+}
+
+/** Persisted message within a local Workbench conversation thread. */
+export interface ThreadMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string;
+  steps?: PlanStep[];
+  modelsUsed?: string[];
+  externalCalls?: number;
+  attachmentName?: string;
+}
+
+/** Multi-turn conversation thread managed in the Workbench store. */
+export interface ConversationThread {
+  id: string;
+  title: string;
+  messages: ThreadMessage[];
+  updatedAt: string;
 }
 
 /** Structured record of a single executed StateLoop step. */

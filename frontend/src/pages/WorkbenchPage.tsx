@@ -1,278 +1,615 @@
-import { useEffect, useState, type ChangeEvent } from "react";
-import { Compass, Eye, Play, RotateCcw, ScanText, Square, Upload } from "lucide-react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  ArrowUp,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eye,
+  Paperclip,
+  Route,
+  ScanText,
+  Sparkles,
+  Square,
+  User,
+  X,
+} from "lucide-react";
 import { ModelBadge } from "../components/ModelBadge";
 import { StepTimeline } from "../components/StepTimeline";
 import { useWorkbenchStream } from "../hooks/useWorkbenchStream";
 import { analyzeVision, extractOcr } from "../services/toolsService";
-import { listModels, selectModel } from "../services/workbenchService";
-import type { ModelInfo, RouteDecision } from "../types/api";
+import { useWorkbenchStore } from "../store/workbenchStore";
+import type { ChatMessage, PlanStep, ThreadMessage } from "../types/api";
 
-/** Primary multi-agent prompt, route preview, OCR/Vision, and StateLoop stream page. */
-export function WorkbenchPage() {
-  const [prompt, setPrompt] = useState("");
-  const [maxSteps, setMaxSteps] = useState(4);
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [routePreview, setRoutePreview] = useState<RouteDecision | null>(null);
-  const [routeError, setRouteError] = useState<string | null>(null);
-  const [isRouting, setIsRouting] = useState(false);
+const STARTER_PROMPTS = [
+  "Search the Knowledge Base for SOP procedures",
+  "Run a Python calculation in the Sandbox to compute pipe flow velocity",
+  "Write a FastAPI health check endpoint",
+  "Summarize our air-gapped architecture and local model routing",
+] as const;
 
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [visionMode, setVisionMode] = useState<"ocr" | "vision">("ocr");
-  const [mediaOutput, setMediaOutput] = useState<string | null>(null);
-  const [isAnalyzingMedia, setIsAnalyzingMedia] = useState(false);
+interface ContentBlock {
+  type: "text" | "code";
+  content: string;
+  language?: string;
+}
 
-  const { isStreaming, events, steps, result, error, progress, startStream, cancelStream, reset } =
-    useWorkbenchStream();
+function parseMessageBlocks(raw: string): ContentBlock[] {
+  const blocks: ContentBlock[] = [];
+  const regex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null = regex.exec(raw);
 
-  useEffect(() => {
-    void listModels()
-      .then(setModels)
-      .catch(() => setModels([]));
-  }, []);
-
-  const handlePreviewRoute = async () => {
-    if (!prompt.trim()) return;
-    setIsRouting(true);
-    setRouteError(null);
-    try {
-      const decision = await selectModel({
-        prompt: prompt.trim(),
-        has_image: Boolean(selectedFile),
-      });
-      setRoutePreview(decision);
-    } catch (err) {
-      setRouteError(err instanceof Error ? err.message : "Failed to preview route.");
-    } finally {
-      setIsRouting(false);
-    }
-  };
-
-  const handleRunHarness = async () => {
-    if (!prompt.trim()) return;
-    const enrichedPrompt = mediaOutput
-      ? `${prompt.trim()}\n\n[Attached ${visionMode.toUpperCase()} Context]\n${mediaOutput}`
-      : prompt.trim();
-    await startStream({ prompt: enrichedPrompt, max_steps: maxSteps });
-  };
-
-  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
-    setSelectedFile(e.target.files?.[0] ?? null);
-    setMediaOutput(null);
-  };
-
-  const handleAnalyzeFile = async () => {
-    if (!selectedFile) return;
-    setIsAnalyzingMedia(true);
-    setRouteError(null);
-    try {
-      if (visionMode === "ocr") {
-        const res = await extractOcr(selectedFile);
-        setMediaOutput(res.text || "(No text detected)");
-      } else {
-        const res = await analyzeVision(
-          selectedFile,
-          prompt.trim() || "Analyze this image and extract key information.",
-        );
-        setMediaOutput(res.analysis);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      const text = raw.slice(lastIndex, match.index).trim();
+      if (text) {
+        blocks.push({ type: "text", content: text });
       }
-    } catch (err) {
-      setRouteError(err instanceof Error ? err.message : "Failed to process file.");
-    } finally {
-      setIsAnalyzingMedia(false);
+    }
+    blocks.push({
+      type: "code",
+      language: match[1] || "text",
+      content: match[2].replace(/\n$/, ""),
+    });
+    lastIndex = regex.lastIndex;
+    match = regex.exec(raw);
+  }
+
+  if (lastIndex < raw.length) {
+    const tail = raw.slice(lastIndex).trim();
+    if (tail) {
+      blocks.push({ type: "text", content: tail });
+    }
+  }
+
+  return blocks.length > 0 ? blocks : [{ type: "text", content: raw }];
+}
+
+function createMessageId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function CodeBlock({ code, language }: { code: string; language?: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
     }
   };
 
   return (
-    <div className="grid gap-6 lg:grid-cols-3">
-      <div className="space-y-6 lg:col-span-2">
-        <section className="rounded-xl border border-slate-800 bg-[#0b1120] p-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-100">Prompt Composer</h2>
-            <label className="flex items-center gap-2 text-xs text-slate-400">
-              Max Steps
-              <select
-                value={maxSteps}
-                onChange={(e) => setMaxSteps(Number(e.target.value))}
-                className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
-              >
-                {[1, 2, 3, 4, 5, 6].map((n) => (
-                  <option key={n} value={n}>{n}</option>
-                ))}
-              </select>
-            </label>
-          </div>
+    <div className="my-2 overflow-hidden rounded-xl border border-slate-800 bg-slate-950">
+      <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-3 py-1.5 text-[11px] text-slate-400">
+        <span className="font-mono uppercase tracking-wider">{language || "code"}</span>
+        <button
+          type="button"
+          onClick={() => void handleCopy()}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+        >
+          {copied ? (
+            <>
+              <Check className="h-3 w-3 text-emerald-400" />
+              <span className="text-emerald-400">Copied</span>
+            </>
+          ) : (
+            <>
+              <Copy className="h-3 w-3" />
+              <span>Copy</span>
+            </>
+          )}
+        </button>
+      </div>
+      <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-slate-200">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
 
-          <textarea
-            rows={4}
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            placeholder="Describe a multi-step enterprise task (analysis, coding, document synthesis)..."
-            className="w-full rounded-lg border border-slate-800 bg-slate-950 p-3 text-sm text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+function CompletedExecutionCard({
+  messageId,
+  steps,
+  modelsUsed,
+  externalCalls,
+}: {
+  messageId: string;
+  steps: PlanStep[];
+  modelsUsed?: string[];
+  externalCalls?: number;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const models =
+    modelsUsed && modelsUsed.length > 0
+      ? modelsUsed
+      : Array.from(new Set(steps.map((s) => s.model_id).filter(Boolean)));
+
+  return (
+    <div className="rounded-xl border border-slate-800/90 bg-[#0b1120]">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        className="flex w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs transition hover:bg-slate-900/60"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+          )}
+          <Route className="h-3.5 w-3.5 text-cyan-400" />
+          <span className="font-medium text-slate-200">
+            Agent Execution &amp; Model Routing
+          </span>
+          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+            Plan → Route → Execute → Verify
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {models.map((modelId) => (
+            <ModelBadge key={modelId} modelId={modelId} />
+          ))}
+          <span className="font-mono text-[11px] text-slate-400">
+            {steps.length} step{steps.length === 1 ? "" : "s"} ·{" "}
+            {externalCalls ?? 0} external
+          </span>
+        </div>
+      </button>
+
+      {expanded && (
+        <div className="border-t border-slate-800/80 p-3">
+          <StepTimeline
+            events={[{ event: "task_completed", data: {} }]}
+            steps={steps}
+            progress={{
+              taskId: messageId,
+              maxSteps: steps.length,
+              currentStepNumber: null,
+              currentAction: null,
+              currentModelId: null,
+              currentTaskType: null,
+              lastVerified: true,
+            }}
+            isStreaming={false}
           />
+        </div>
+      )}
+    </div>
+  );
+}
 
-          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-slate-600">
-              <Upload className="h-3.5 w-3.5 text-cyan-400" />
-              <span>{selectedFile ? selectedFile.name : "Attach Image (OCR / Vision)"}</span>
-              <input type="file" accept="image/*" onChange={handleFileChange} className="hidden" />
-            </label>
+/** Claude / Codex-style centered multi-turn Workbench conversation interface. */
+export function WorkbenchPage() {
+  const {
+    state,
+    refreshTelemetry,
+    appendMessage,
+    updateLastAssistantMessage,
+  } = useWorkbenchStore();
 
-            <div className="flex rounded-md border border-slate-800 bg-slate-900 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setVisionMode("ocr")}
-                className={`inline-flex items-center gap-1 rounded px-2.5 py-1 ${
-                  visionMode === "ocr" ? "bg-cyan-500/20 text-cyan-300" : "text-slate-400"
-                }`}
-              >
-                <ScanText className="h-3 w-3" /> OCR
-              </button>
-              <button
-                type="button"
-                onClick={() => setVisionMode("vision")}
-                className={`inline-flex items-center gap-1 rounded px-2.5 py-1 ${
-                  visionMode === "vision" ? "bg-cyan-500/20 text-cyan-300" : "text-slate-400"
-                }`}
-              >
-                <Eye className="h-3 w-3" /> Vision
-              </button>
-            </div>
+  const {
+    isStreaming,
+    events,
+    steps,
+    result,
+    error,
+    progress,
+    startStream,
+    cancelStream,
+  } = useWorkbenchStream();
 
-            {selectedFile && (
-              <button
-                type="button"
-                onClick={handleAnalyzeFile}
-                disabled={isAnalyzingMedia}
-                className="rounded-md border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 disabled:opacity-50"
-              >
-                {isAnalyzingMedia ? "Processing..." : `Run ${visionMode.toUpperCase()}`}
-              </button>
-            )}
-          </div>
+  const [prompt, setPrompt] = useState("");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [visionMode, setVisionMode] = useState<"ocr" | "vision">("ocr");
+  const [analyzingFile, setAnalyzingFile] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
 
-          {mediaOutput && (
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-slate-200">
-              <div className="mb-1 font-semibold uppercase tracking-wider text-amber-400">
-                {visionMode} Output (attached to next run)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const streamingThreadRef = useRef<string | null>(null);
+
+  const activeThread = useMemo(
+    () =>
+      state.threads.find((t) => t.id === state.activeThreadId) ??
+      state.threads[0],
+    [state.threads, state.activeThreadId],
+  );
+
+  // Auto-resize composer textarea
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+  }, [prompt]);
+
+  // Sync streaming events & final result into the active thread's assistant message
+  useEffect(() => {
+    const targetThreadId = streamingThreadRef.current;
+    if (!targetThreadId) return;
+
+    if (result) {
+      updateLastAssistantMessage(targetThreadId, {
+        content: result.final_output,
+        steps: result.steps,
+        modelsUsed: result.models_used,
+        externalCalls: result.external_calls,
+      });
+      if (!isStreaming) {
+        streamingThreadRef.current = null;
+        void refreshTelemetry();
+      }
+      return;
+    }
+
+    if (error && !isStreaming) {
+      updateLastAssistantMessage(targetThreadId, {
+        content: `Task failed: ${error}`,
+      });
+      streamingThreadRef.current = null;
+      return;
+    }
+
+    if (steps.length > 0) {
+      updateLastAssistantMessage(targetThreadId, { steps });
+    }
+  }, [result, steps, error, isStreaming, updateLastAssistantMessage, refreshTelemetry]);
+
+  // Scroll conversation stream to latest message
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [activeThread?.messages.length, events.length, isStreaming]);
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    setSelectedFile(e.target.files?.[0] ?? null);
+    setAttachmentError(null);
+  };
+
+  const clearAttachment = () => {
+    setSelectedFile(null);
+    setAttachmentError(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  };
+
+  const sendPrompt = async (rawText: string) => {
+    const trimmed = rawText.trim();
+    if ((!trimmed && !selectedFile) || isStreaming || analyzingFile || !activeThread) {
+      return;
+    }
+
+    setAttachmentError(null);
+    let enrichedPrompt = trimmed || `Analyze attached file (${selectedFile?.name ?? "image"})`;
+    const attachedName = selectedFile?.name;
+
+    if (selectedFile) {
+      setAnalyzingFile(true);
+      try {
+        if (visionMode === "ocr") {
+          const ocrRes = await extractOcr(selectedFile);
+          const extracted = ocrRes.text.trim() || "(No text detected)";
+          enrichedPrompt = `${enrichedPrompt}\n\n[Attached OCR Context: ${selectedFile.name}]\n${extracted}`;
+        } else {
+          const visionRes = await analyzeVision(
+            selectedFile,
+            trimmed || "Analyze this image and extract key information.",
+          );
+          enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
+        }
+      } catch (err) {
+        setAttachmentError(
+          err instanceof Error ? err.message : "Failed to process attached image.",
+        );
+        setAnalyzingFile(false);
+        return;
+      } finally {
+        setAnalyzingFile(false);
+      }
+    }
+
+    const history: ChatMessage[] = activeThread.messages
+      .filter((m) => m.content.trim().length > 0)
+      .slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    const now = new Date().toISOString();
+    const userMsg: ThreadMessage = {
+      id: createMessageId("user"),
+      role: "user",
+      content: trimmed || `Analyze ${attachedName ?? "attachment"}`,
+      createdAt: now,
+      attachmentName: attachedName,
+    };
+
+    const assistantMsg: ThreadMessage = {
+      id: createMessageId("assistant"),
+      role: "assistant",
+      content: "",
+      createdAt: now,
+      steps: [],
+      modelsUsed: [],
+    };
+
+    appendMessage(activeThread.id, userMsg);
+    appendMessage(activeThread.id, assistantMsg);
+    setPrompt("");
+    clearAttachment();
+
+    streamingThreadRef.current = activeThread.id;
+    await startStream({
+      prompt: enrichedPrompt,
+      max_steps: 4,
+      history,
+    });
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void sendPrompt(prompt);
+    }
+  };
+
+  const messages = activeThread?.messages ?? [];
+
+  return (
+    <div className="-m-4 flex h-[calc(100vh-3.5rem)] flex-col lg:-m-6">
+      <div className="flex-1 overflow-y-auto px-4 py-6">
+        <div className="mx-auto max-w-3xl space-y-6">
+          {messages.length === 0 ? (
+            <div className="flex min-h-[55vh] flex-col items-center justify-center space-y-8 py-8 text-center">
+              <div className="space-y-3">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
+                  <Sparkles className="h-6 w-6" />
+                </div>
+                <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
+                  SovereignAI Workbench
+                </h1>
+                <p className="mx-auto max-w-md text-sm text-slate-400">
+                  100% air-gapped multi-agent workspace with local Ollama routing,
+                  hybrid RAG, OCR/Vision, and isolated{" "}
+                  <code className="font-mono text-xs text-cyan-300">
+                    --network=none
+                  </code>{" "}
+                  execution.
+                </p>
               </div>
-              <p className="whitespace-pre-wrap font-mono text-[11px]">{mediaOutput}</p>
+
+              <div className="grid w-full gap-3 sm:grid-cols-2">
+                {STARTER_PROMPTS.map((starter) => (
+                  <button
+                    key={starter}
+                    type="button"
+                    onClick={() => void sendPrompt(starter)}
+                    className="rounded-xl border border-slate-800 bg-[#0b1120] p-4 text-left text-xs leading-relaxed text-slate-300 transition hover:border-cyan-500/40 hover:bg-slate-900 hover:text-slate-100"
+                  >
+                    {starter}
+                  </button>
+                ))}
+              </div>
             </div>
+          ) : (
+            messages.map((msg, idx) => {
+              const isLastAssistant =
+                msg.role === "assistant" &&
+                idx === messages.length - 1 &&
+                isStreaming &&
+                streamingThreadRef.current === activeThread?.id;
+
+              if (msg.role === "user") {
+                return (
+                  <div key={msg.id} className="flex justify-end">
+                    <div className="max-w-[85%] space-y-2 rounded-2xl border border-slate-800 bg-slate-900/90 px-4 py-3 text-sm text-slate-100">
+                      <div className="flex items-center gap-2 text-[11px] font-medium text-slate-400">
+                        <User className="h-3.5 w-3.5 text-cyan-400" />
+                        <span>You</span>
+                        {msg.attachmentName && (
+                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                            {msg.attachmentName}
+                          </span>
+                        )}
+                      </div>
+                      <p className="whitespace-pre-wrap leading-relaxed">
+                        {msg.content}
+                      </p>
+                    </div>
+                  </div>
+                );
+              }
+
+              const blocks = msg.content ? parseMessageBlocks(msg.content) : [];
+
+              return (
+                <div key={msg.id} className="space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-medium text-slate-400">
+                    <div className="flex h-6 w-6 items-center justify-center rounded-md border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
+                      <Bot className="h-3.5 w-3.5" />
+                    </div>
+                    <span className="text-slate-200">SovereignAI</span>
+                    {isLastAssistant && progress.currentModelId && (
+                      <ModelBadge modelId={progress.currentModelId} />
+                    )}
+                  </div>
+
+                  {isLastAssistant ? (
+                    <StepTimeline
+                      events={events}
+                      steps={steps}
+                      progress={progress}
+                      isStreaming={isStreaming}
+                    />
+                  ) : (
+                    msg.steps &&
+                    msg.steps.length > 0 && (
+                      <CompletedExecutionCard
+                        messageId={msg.id}
+                        steps={msg.steps}
+                        modelsUsed={msg.modelsUsed}
+                        externalCalls={msg.externalCalls}
+                      />
+                    )
+                  )}
+
+                  {blocks.length > 0 && (
+                    <div className="space-y-2 pl-8 text-sm leading-relaxed text-slate-200">
+                      {blocks.map((block, blockIdx) =>
+                        block.type === "code" ? (
+                          <CodeBlock
+                            key={`${msg.id}-code-${blockIdx}`}
+                            code={block.content}
+                            language={block.language}
+                          />
+                        ) : (
+                          <p
+                            key={`${msg.id}-text-${blockIdx}`}
+                            className="whitespace-pre-wrap"
+                          >
+                            {block.content}
+                          </p>
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
           )}
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handlePreviewRoute}
-              disabled={isRouting || !prompt.trim()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50"
-            >
-              <Compass className="h-3.5 w-3.5" />
-              {isRouting ? "Routing..." : "Preview Route"}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleRunHarness}
-              disabled={isStreaming || !prompt.trim()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-            >
-              <Play className="h-3.5 w-3.5" />
-              Run Agent Harness
-            </button>
-
-            {isStreaming && (
-              <button
-                type="button"
-                onClick={cancelStream}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs font-medium text-rose-300"
-              >
-                <Square className="h-3.5 w-3.5" /> Stop
-              </button>
-            )}
-
-            {(events.length > 0 || result) && !isStreaming && (
-              <button
-                type="button"
-                onClick={reset}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-900"
-              >
-                <RotateCcw className="h-3.5 w-3.5" /> Reset
-              </button>
-            )}
-          </div>
-
-          {(routeError || error) && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
-              {routeError ?? error}
-            </div>
-          )}
-        </section>
-
-        {routePreview && (
-          <section className="rounded-xl border border-cyan-500/30 bg-[#0b1120] p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-cyan-400">
-                Router Decision Preview
-              </h3>
-              <ModelBadge
-                modelId={routePreview.model_id}
-                role={routePreview.role}
-                ramGb={routePreview.estimated_ram_gb}
-              />
-            </div>
-            <p className="mt-2 text-xs text-slate-300">{routePreview.rationale}</p>
-            <div className="mt-2 flex gap-4 font-mono text-[11px] text-slate-400">
-              <span>Task: {routePreview.task_type}</span>
-              <span>Context: {routePreview.num_ctx} tokens</span>
-            </div>
-          </section>
-        )}
-
-        <StepTimeline events={events} steps={steps} progress={progress} isStreaming={isStreaming} />
-
-        {result && (
-          <section className="rounded-xl border border-emerald-500/30 bg-[#0b1120] p-4 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
-              <h3 className="text-sm font-semibold text-emerald-400">Final Output</h3>
-              <span className="font-mono text-xs text-slate-400">
-                External Calls: {result.external_calls} · Models: {result.models_used.join(", ")}
-              </span>
-            </div>
-            <p className="whitespace-pre-wrap text-sm leading-relaxed text-slate-200">
-              {result.final_output}
-            </p>
-          </section>
-        )}
+          <div ref={bottomRef} />
+        </div>
       </div>
 
-      <aside className="rounded-xl border border-slate-800 bg-[#0b1120] p-4 h-fit space-y-3">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-          <h2 className="text-sm font-semibold text-slate-100">Registered Models</h2>
-          <span className="font-mono text-xs text-slate-400">{models.length} local</span>
-        </div>
-        <div className="space-y-2.5">
-          {models.length === 0 ? (
-            <p className="text-xs text-slate-500">No models loaded from registry.</p>
-          ) : (
-            models.map((m) => (
-              <div key={m.id} className="rounded-lg border border-slate-800 bg-slate-950/80 p-3 space-y-1.5">
-                <ModelBadge modelId={m.id} ramGb={m.ram_gb} resident={m.resident} />
-                <div className="text-xs text-slate-400">Role: {m.role} · ctx {m.num_ctx}</div>
-                <div className="flex flex-wrap gap-1">
-                  {m.capabilities.map((cap) => (
-                    <span
-                      key={cap}
-                      className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
-                    >
-                      {cap}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))
+      {/* Centered Bottom Composer */}
+      <div className="border-t border-slate-800/80 bg-slate-950/95 px-4 py-3 backdrop-blur">
+        <div className="mx-auto max-w-3xl space-y-2">
+          {attachmentError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {attachmentError}
+            </div>
           )}
+
+          {selectedFile && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0b1120] px-3 py-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <Paperclip className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                <span className="truncate font-mono text-slate-200">
+                  {selectedFile.name}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="flex rounded-md border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setVisionMode("ocr")}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
+                      visionMode === "ocr"
+                        ? "bg-cyan-500/20 text-cyan-300"
+                        : "text-slate-400"
+                    }`}
+                  >
+                    <ScanText className="h-3 w-3" /> OCR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisionMode("vision")}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
+                      visionMode === "vision"
+                        ? "bg-cyan-500/20 text-cyan-300"
+                        : "text-slate-400"
+                    }`}
+                  >
+                    <Eye className="h-3 w-3" /> Vision
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  aria-label="Remove attachment"
+                  onClick={clearAttachment}
+                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-2xl border border-slate-800 bg-[#0b1120] p-2.5 focus-within:border-cyan-500/50">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask SovereignAI anything... (Enter to send, Shift+Enter for newline)"
+              className="max-h-48 w-full resize-none bg-transparent px-2 py-1.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
+            />
+
+            <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-800/70 pt-2">
+              <div className="flex items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:text-slate-100">
+                  <Paperclip className="h-3.5 w-3.5 text-cyan-400" />
+                  <span>Attach Image</span>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                </label>
+                {analyzingFile && (
+                  <span className="text-[11px] text-amber-300">
+                    Running local {visionMode.toUpperCase()}...
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {isStreaming ? (
+                  <button
+                    type="button"
+                    onClick={cancelStream}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    Stop
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void sendPrompt(prompt)}
+                    disabled={analyzingFile || (!prompt.trim() && !selectedFile)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-40"
+                  >
+                    <span>Send</span>
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
-      </aside>
+      </div>
     </div>
   );
 }

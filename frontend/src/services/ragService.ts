@@ -5,7 +5,7 @@ import type {
   SearchRequest,
   SearchResponse,
 } from "../types/api";
-import { requestJson } from "./apiClient";
+import { requestFormData, requestJson } from "./apiClient";
 
 /** Ingest text into the local FAISS + BM25 hybrid index. */
 export function ingest(request: IngestRequest): Promise<IngestResponse> {
@@ -13,6 +13,13 @@ export function ingest(request: IngestRequest): Promise<IngestResponse> {
     method: "POST",
     body: JSON.stringify(request),
   });
+}
+
+/** Upload and ingest a document file into the local FAISS + BM25 hybrid index. */
+export function ingestFile(file: File): Promise<IngestResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  return requestFormData<IngestResponse>("/api/v1/rag/ingest-file", formData);
 }
 
 /** Execute hybrid dense + BM25 search with Reciprocal Rank Fusion. */

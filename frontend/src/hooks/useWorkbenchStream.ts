@@ -207,8 +207,22 @@ export function useWorkbenchStream(): UseWorkbenchStreamReturn {
     abortControllerRef.current = controller;
     dispatch({ type: "START" });
 
+    const sanitizedHistory = request.history
+      ?.filter((item) => item.content.trim().length > 0)
+      .map((item) => ({
+        role: item.role,
+        content: item.content,
+      }));
+
+    const payload: TaskRequest = {
+      ...request,
+      ...(sanitizedHistory && sanitizedHistory.length > 0
+        ? { history: sanitizedHistory }
+        : { history: undefined }),
+    };
+
     try {
-      await streamTask(request, {
+      await streamTask(payload, {
         signal: controller.signal,
         onEvent: (event) => {
           dispatch({ type: "EVENT", payload: event });
