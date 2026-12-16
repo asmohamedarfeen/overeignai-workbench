@@ -77,6 +77,8 @@ class VisionService:
             ],
             "stream": False,
         }
+        if selected_model.startswith("qwen3.5"):
+            payload["reasoning_effort"] = "none"
 
         async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
             response = await client.post(url, json=payload)

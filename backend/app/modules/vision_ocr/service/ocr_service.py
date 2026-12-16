@@ -86,10 +86,19 @@ class OCRService:
                         self._lang,
                         self._use_angle_cls,
                     )
-                    self._engine = PaddleOCR(
-                        use_angle_cls=self._use_angle_cls,
-                        lang=self._lang,
-                    )
+                    try:
+                        # Disable oneDNN/MKL-DNN to avoid PaddlePaddle 3.x PIR attribute
+                        # NotImplementedError on Windows CPU inference.
+                        self._engine = PaddleOCR(
+                            use_angle_cls=self._use_angle_cls,
+                            lang=self._lang,
+                            enable_mkldnn=False,
+                        )
+                    except TypeError:
+                        self._engine = PaddleOCR(
+                            use_angle_cls=self._use_angle_cls,
+                            lang=self._lang,
+                        )
         return self._engine
 
     def extract_from_path(self, file_path: str) -> OCRResponse:
