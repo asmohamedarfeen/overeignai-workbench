@@ -2,10 +2,46 @@
 
 :root {
   color-scheme: dark;
+  --bg-canvas: #060a13;
+  --bg-surface: #0b1120;
+  --bg-elevated: #0f172a;
+  --border-subtle: rgba(30, 41, 59, 0.9);
+  --accent-primary: #22d3ee;
+  --accent-sovereign: #34d399;
+  --scrollbar-thumb: #334155;
+  --scrollbar-track: #0b1120;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  * {
+    scrollbar-width: auto;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
 }
 
 body {
   margin: 0;
+  background-color: var(--bg-canvas);
+  color: #f1f5f9;
+  caret-color: var(--accent-primary);
   font-family:
     Inter,
     -apple-system,
@@ -13,4 +49,42 @@ body {
     "Segoe UI",
     Roboto,
     sans-serif;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background-color: rgba(34, 211, 238, 0.24);
+  color: #f8fafc;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

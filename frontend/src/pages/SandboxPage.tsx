@@ -137,7 +137,7 @@ export function SandboxPage() {
         </span>
       </div>
 
-      <section className="space-y-3 rounded-xl border border-slate-800 bg-[#0b1120] p-4">
+      <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[var(--bg-surface)] p-4">
         <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
           Quick Preset Tests
         </div>
@@ -161,7 +161,7 @@ export function SandboxPage() {
         </div>
       </section>
 
-      <section className="space-y-4 rounded-xl border border-slate-800 bg-[#0b1120] p-4">
+      <section className="space-y-4 rounded-xl border border-slate-800/90 bg-[var(--bg-surface)] p-4">
         <form onSubmit={handleSubmit} className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -175,6 +175,7 @@ export function SandboxPage() {
                 <button
                   key={lang}
                   type="button"
+                  aria-pressed={language === lang}
                   onClick={() => setLanguage(lang)}
                   className={`rounded-md px-3 py-1 font-mono text-xs transition ${
                     language === lang
@@ -190,6 +191,7 @@ export function SandboxPage() {
 
           <textarea
             rows={8}
+            aria-label="Sandbox code editor"
             value={code}
             onChange={(e) => setCode(e.target.value)}
             spellCheck={false}
@@ -224,7 +226,10 @@ export function SandboxPage() {
         </form>
 
         {error && (
-          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300"
+          >
             {error}
           </div>
         )}

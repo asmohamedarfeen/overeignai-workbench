@@ -8,6 +8,7 @@ import {
 } from "react";
 import {
   ArrowUp,
+  ArrowUpRight,
   Bot,
   Check,
   ChevronDown,
@@ -135,6 +136,41 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
   );
 }
 
+function CopyResponseButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={() => void handleCopy()}
+      aria-label="Copy response"
+      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-200"
+    >
+      {copied ? (
+        <>
+          <Check className="h-3 w-3 text-emerald-400" />
+          <span className="text-emerald-400">Copied</span>
+        </>
+      ) : (
+        <>
+          <Copy className="h-3 w-3" />
+          <span>Copy</span>
+        </>
+      )}
+    </button>
+  );
+}
+
 function CompletedToolActivityCard({
   toolCalls,
   modelsUsed,
@@ -152,11 +188,12 @@ function CompletedToolActivityCard({
   const models = modelsUsed ?? [];
 
   return (
-    <div className="rounded-xl border border-slate-800/90 bg-[#0b1120]">
+    <div className="rounded-xl border border-slate-800/90 bg-[var(--bg-surface)]">
       <button
         type="button"
+        aria-expanded={expanded}
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition hover:bg-slate-900/60"
+        className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-xs transition hover:bg-slate-900/60"
       >
         <div className="flex flex-wrap items-center gap-2">
           {expanded ? (
@@ -420,9 +457,10 @@ export function WorkbenchPage() {
                     key={starter}
                     type="button"
                     onClick={() => void sendPrompt(starter)}
-                    className="rounded-xl border border-slate-800 bg-[#0b1120] p-4 text-left text-xs leading-relaxed text-slate-300 transition hover:border-cyan-500/40 hover:bg-slate-900 hover:text-slate-100"
+                    className="group flex items-start justify-between gap-3 rounded-xl border border-slate-800/90 bg-[var(--bg-surface)] p-4 text-left text-xs leading-relaxed text-slate-300 transition hover:border-cyan-500/40 hover:bg-slate-900/90 hover:text-slate-100"
                   >
-                    {starter}
+                    <span>{starter}</span>
+                    <ArrowUpRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500 transition group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-cyan-400" />
                   </button>
                 ))}
               </div>
@@ -463,12 +501,17 @@ export function WorkbenchPage() {
 
               return (
                 <div key={msg.id} className="space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-medium text-slate-400">
-                    <div className="flex h-6 w-6 items-center justify-center rounded-md border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
-                      <Bot className="h-3.5 w-3.5" />
+                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-400">
+                    <div className="flex items-center gap-2">
+                      <div className="flex h-6 w-6 items-center justify-center rounded-md border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
+                        <Bot className="h-3.5 w-3.5" />
+                      </div>
+                      <span className="text-slate-200">SovereignAI</span>
+                      {displayModelId && <ModelBadge modelId={displayModelId} />}
                     </div>
-                    <span className="text-slate-200">SovereignAI</span>
-                    {displayModelId && <ModelBadge modelId={displayModelId} />}
+                    {!isLastAssistant && msg.content.trim().length > 0 && (
+                      <CopyResponseButton text={msg.content} />
+                    )}
                   </div>
 
                   {isLastAssistant ? (
@@ -580,10 +623,11 @@ export function WorkbenchPage() {
             </div>
           )}
 
-          <div className="rounded-2xl border border-slate-800 bg-[#0b1120] p-2.5 focus-within:border-cyan-500/50">
+          <div className="rounded-2xl border border-slate-800 bg-[var(--bg-surface)] p-2.5 shadow-lg shadow-black/25 transition focus-within:border-cyan-500/50">
             <textarea
               ref={textareaRef}
               rows={1}
+              aria-label="Prompt input"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={handleKeyDown}
@@ -602,8 +646,9 @@ export function WorkbenchPage() {
                     <button
                       key={m.value}
                       type="button"
+                      aria-pressed={agentMode === m.value}
                       onClick={() => setAgentMode(m.value)}
-                      className={`rounded-md px-2 py-1 font-medium transition ${
+                      className={`rounded-md px-2.5 py-1 font-medium transition ${
                         agentMode === m.value
                           ? "bg-cyan-500/20 text-cyan-300"
                           : "text-slate-400 hover:text-slate-200"

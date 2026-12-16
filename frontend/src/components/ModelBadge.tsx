@@ -16,7 +16,7 @@ export function ModelBadge({ modelId, role, ramGb, resident }: ModelBadgeProps) 
       <span className="font-mono">{modelId}</span>
       {role && <span className="text-slate-400">({role})</span>}
       {ramGb !== undefined && (
-        <span className="rounded bg-slate-900/80 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
+        <span className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-slate-300">
           {formatRamGb(ramGb)}
         </span>
       )}

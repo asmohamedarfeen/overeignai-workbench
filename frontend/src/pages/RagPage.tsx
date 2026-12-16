@@ -129,18 +129,29 @@ export function RagPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold tracking-tight text-slate-100">
+            Knowledge Base
+          </h1>
+          <p className="text-xs text-slate-400">
+            Local hybrid RAG index combining FAISS vector similarity and BM25 lexical search.
+          </p>
+        </div>
+        <span className="rounded-full border border-slate-800 bg-[var(--bg-surface)] px-3 py-1 font-mono text-xs tabular-nums text-slate-300">
+          {documents.length} document{documents.length === 1 ? "" : "s"} indexed
+        </span>
+      </div>
+
       {/* Prominent Ingested Knowledge Table */}
-      <section className="space-y-3 rounded-xl border border-slate-800 bg-[#0b1120] p-4">
+      <section className="space-y-3 rounded-xl border border-slate-800/90 bg-[var(--bg-surface)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2">
             <Database className="h-4 w-4 text-cyan-400" />
-            <h1 className="text-sm font-semibold text-slate-100">
+            <h2 className="text-sm font-semibold text-slate-100">
               Ingested Knowledge
-            </h1>
+            </h2>
           </div>
-          <span className="rounded-full border border-slate-800 bg-slate-950 px-2.5 py-0.5 font-mono text-xs text-slate-400">
-            {documents.length} document{documents.length === 1 ? "" : "s"}
-          </span>
         </div>
 
         {loadingDocs ? (
@@ -155,10 +166,10 @@ export function RagPage() {
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
-                  <th className="py-2 pr-4 font-medium">Title</th>
-                  <th className="py-2 pr-4 font-medium">Source</th>
-                  <th className="py-2 pr-4 font-medium">Chunks</th>
-                  <th className="py-2 font-medium">Created At</th>
+                  <th scope="col" className="py-2 pr-4 font-medium">Title</th>
+                  <th scope="col" className="py-2 pr-4 font-medium">Source</th>
+                  <th scope="col" className="py-2 pr-4 font-medium">Chunks</th>
+                  <th scope="col" className="py-2 font-medium">Created At</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
@@ -181,10 +192,10 @@ export function RagPage() {
                       <td className="py-2.5 pr-4 font-mono text-[11px] text-slate-400">
                         {doc.source ?? "local"}
                       </td>
-                      <td className="py-2.5 pr-4 font-mono text-[11px] text-emerald-400">
+                      <td className="py-2.5 pr-4 font-mono text-[11px] tabular-nums text-emerald-400">
                         {doc.chunks_indexed ?? "—"}
                       </td>
-                      <td className="py-2.5 font-mono text-[11px] text-slate-500">
+                      <td className="py-2.5 font-mono text-[11px] tabular-nums text-slate-500">
                         {createdAt}
                       </td>
                     </tr>
@@ -198,7 +209,7 @@ export function RagPage() {
 
       <div className="grid gap-6 lg:grid-cols-2">
         {/* Ingestion Panel: File Upload + Paste Text */}
-        <section className="space-y-4 rounded-xl border border-slate-800 bg-[#0b1120] p-4 h-fit">
+        <section className="h-fit space-y-4 rounded-xl border border-slate-800/90 bg-[var(--bg-surface)] p-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
             <div className="flex items-center gap-2">
               <BookPlus className="h-4 w-4 text-emerald-400" />
@@ -210,6 +221,7 @@ export function RagPage() {
             <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-xs">
               <button
                 type="button"
+                aria-pressed={ingestMode === "file"}
                 onClick={() => setIngestMode("file")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
                   ingestMode === "file"
@@ -222,6 +234,7 @@ export function RagPage() {
               </button>
               <button
                 type="button"
+                aria-pressed={ingestMode === "text"}
                 onClick={() => setIngestMode("text")}
                 className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
                   ingestMode === "text"

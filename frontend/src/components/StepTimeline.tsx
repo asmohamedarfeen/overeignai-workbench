@@ -47,6 +47,7 @@ function ToolCallRow({ call }: { call: ToolCallRecord }) {
       <button
         type="button"
         disabled={!hasOutput}
+        aria-expanded={hasOutput ? expanded : undefined}
         onClick={() => hasOutput && setExpanded((prev) => !prev)}
         className={`flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs ${
           hasOutput
