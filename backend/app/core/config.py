@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     )
     max_agent_steps: int = Field(default=6, ge=1, le=50)
     audit_log_path: Path = Field(default_factory=lambda: Path("logs/audit.jsonl"))
+    session_db_path: Path = Field(
+        default_factory=lambda: _REPO_ROOT / "data" / "workbench.db"
+    )
 
 
 @lru_cache(maxsize=1)

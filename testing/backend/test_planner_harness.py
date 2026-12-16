@@ -1,17 +1,21 @@
-"""Tests for WorkbenchHarness StateLoop, /api/v1/tasks/run, and /health."""
+"""Tests for OpenCode-style SessionLoop, classifier, sessions API, and /health."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
+
+from app.modules.planner.repository.session_repository import SessionRepository
 from app.modules.planner.schemas.planner_schema import TaskRequest
+from app.modules.planner.service.classifier import classify_task
 from app.modules.planner.service.harness_service import (
     WorkbenchHarness,
     get_workbench_harness,
 )
-from fastapi.testclient import TestClient
 
 
 def test_health_endpoint(client: TestClient) -> None:
@@ -25,60 +29,153 @@ def test_health_endpoint(client: TestClient) -> None:
     assert payload["sovereignty"]["external_calls"] == 0
 
 
+def test_classifier_fast_path_for_greetings() -> None:
+    """Simple greetings and short chat prompts classify as fast-path 'chat'."""
+    for prompt in ("hello", "Hi there!", "thanks", "who are you?", "good morning"):
+        intent, task_type = classify_task(prompt, mode="auto", has_file=False)
+        assert intent == "chat", f"Expected chat for {prompt!r}"
+        assert task_type == "routing"
+
+
+def test_classifier_routes_tool_and_build_tasks_to_agent() -> None:
+    """Code, RAG, sandbox, and explicit build/plan modes classify as 'agent'."""
+    intent_rag, _ = classify_task("Search the knowledge base for SOP", mode="auto")
+    assert intent_rag == "agent"
+
+    intent_code, task_code = classify_task("Write a Python FastAPI endpoint", mode="auto")
+    assert intent_code == "agent"
+    assert task_code == "coding"
+
+    intent_forced_chat, _ = classify_task("Write a Python script", mode="chat")
+    assert intent_forced_chat == "chat"
+
+    intent_forced_plan, _ = classify_task("hello", mode="plan")
+    assert intent_forced_plan == "agent"
+
+
 @pytest.mark.asyncio
-async def test_workbench_harness_state_loop_unit_mocked() -> None:
-    """WorkbenchHarness StateLoop plans, routes, executes, and verifies with mocked PydanticAI."""
-    harness = WorkbenchHarness()
+async def test_workbench_harness_chat_fast_path(tmp_path: Path) -> None:
+    """Simple greeting skips planning/tools and uses qwen3:4b directly."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
     fake_agent = MagicMock()
     fake_agent.run = AsyncMock(
-        return_value=SimpleNamespace(output="Mocked local summary from qwen3:4b")
+        return_value=SimpleNamespace(output="Hello! How can I help you today?")
     )
 
-    with patch.object(harness, "build_agent", return_value=fake_agent):
+    with patch.object(harness, "build_agent", return_value=fake_agent) as mock_build:
+        result = await harness.run_task(TaskRequest(prompt="hello", mode="auto"))
+
+    assert result.status == "completed"
+    assert result.intent == "chat"
+    assert result.tool_calls == []
+    assert result.models_used == ["qwen3:4b"]
+    assert result.final_output == "Hello! How can I help you today?"
+    assert result.external_calls == 0
+
+    # Verify build_agent was called with no tools for fast-path chat
+    _, kwargs = mock_build.call_args
+    assert kwargs["tools"] == []
+
+    # Verify session persisted both user & assistant messages
+    session = repo.get_session(result.session_id)
+    assert session is not None
+    assert len(session.messages) == 2
+    assert session.messages[0].content == "hello"
+    assert session.messages[1].intent == "chat"
+
+
+@pytest.mark.asyncio
+async def test_workbench_harness_plan_mode_equips_readonly_tools(tmp_path: Path) -> None:
+    """Plan mode equips only read-only tools (no sandbox_exec or generate_document)."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
+    fake_agent = MagicMock()
+    fake_agent.run = AsyncMock(
+        return_value=SimpleNamespace(output="Read-only architectural plan.")
+    )
+
+    with patch.object(harness, "build_agent", return_value=fake_agent) as mock_build:
         result = await harness.run_task(
-            TaskRequest(prompt="Summarize the quarterly compliance report.", max_steps=3)
+            TaskRequest(prompt="Analyze the SOP architecture", mode="plan")
         )
 
     assert result.status == "completed"
-    assert result.final_output == "Mocked local summary from qwen3:4b"
-    assert result.models_used == ["qwen3:4b"]
-    assert len(result.steps) == 1
-    assert result.steps[0].action == "execute_task"
-    assert result.steps[0].status == "completed"
-    assert result.external_calls == 0
-    fake_agent.run.assert_awaited_once()
+    assert result.intent == "agent"
+    assert result.mode == "plan"
+    _, kwargs = mock_build.call_args
+    tool_names = [fn.__name__ for fn in kwargs["tools"]]
+    assert "rag_search_tool" in tool_names
+    assert "sandbox_exec_tool" not in tool_names
+    assert "generate_document_tool" not in tool_names
 
 
-def test_tasks_run_endpoint_unit_mocked(client: TestClient) -> None:
-    """POST /api/v1/tasks/run executes StateLoop and returns TaskResult with external_calls == 0."""
+def test_tasks_stream_hello_emits_no_tool_calls(client: TestClient, tmp_path: Path) -> None:
+    """POST /api/v1/tasks/stream for 'hello' emits session_started and task_completed only."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
     harness = get_workbench_harness()
     fake_agent = MagicMock()
-    fake_agent.run = AsyncMock(
-        return_value=SimpleNamespace(output="Endpoint mocked local response")
-    )
+    fake_agent.run = AsyncMock(return_value=SimpleNamespace(output="Hi there!"))
 
-    with patch.object(harness, "build_agent", return_value=fake_agent):
+    with (
+        patch(
+            "app.modules.planner.service.harness_service.get_session_repository",
+            return_value=repo,
+        ),
+        patch.object(harness, "build_agent", return_value=fake_agent),
+    ):
         response = client.post(
-            "/api/v1/tasks/run",
-            json={"prompt": "Summarize the air-gapped architecture.", "max_steps": 3},
+            "/api/v1/tasks/stream",
+            json={"prompt": "hello", "mode": "auto"},
         )
 
     assert response.status_code == 200
-    payload = response.json()
-    assert payload["status"] == "completed"
-    assert payload["final_output"] == "Endpoint mocked local response"
-    assert payload["models_used"] == ["qwen3:4b"]
-    assert payload["external_calls"] == 0
+    body = response.text
+    assert "event: session_started" in body
+    assert "event: task_completed" in body
+    assert "event: tool_call" not in body
+    assert "event: step_planned" not in body
+
+
+def test_sessions_crud_endpoints(client: TestClient, tmp_path: Path) -> None:
+    """GET/POST/DELETE /api/v1/sessions manage lightweight SQLite sessions."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+
+    with (
+        patch(
+            "app.modules.planner.api.routes.get_session_repository",
+            return_value=repo,
+        ),
+    ):
+        created = client.post(
+            "/api/v1/sessions",
+            json={"title": "Test Session", "mode": "build"},
+        )
+        assert created.status_code == 201
+        session_id = created.json()["id"]
+
+        listed = client.get("/api/v1/sessions")
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1
+
+        detail = client.get(f"/api/v1/sessions/{session_id}")
+        assert detail.status_code == 200
+        assert detail.json()["title"] == "Test Session"
+
+        deleted = client.delete(f"/api/v1/sessions/{session_id}")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_workbench_harness_live_ollama_qwen3() -> None:
-    """Integration test running WorkbenchHarness StateLoop against live Ollama qwen3:4b."""
+    """Integration test running WorkbenchHarness SessionLoop against live Ollama qwen3:4b."""
     harness = WorkbenchHarness()
     result = await harness.run_task(
         TaskRequest(
             prompt="Reply with a short confirmation that local inference is active.",
+            mode="chat",
             max_steps=2,
         )
     )

@@ -1,13 +1,15 @@
-"""Agentic planning harness combining PydanticAI and a deterministic StateLoop."""
+"""Lightweight OpenCode-style agentic session harness using PydanticAI."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+import functools
+import inspect
+import json
+from collections.abc import AsyncIterator, Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from app.core.config import get_settings
@@ -19,12 +21,19 @@ from app.modules.documents.schemas.document_schema import (
     GenerateDocumentRequest,
 )
 from app.modules.documents.service.document_service import get_document_service
+from app.modules.planner.repository.session_repository import (
+    SessionRepository,
+    get_session_repository,
+)
 from app.modules.planner.schemas.planner_schema import (
-    PlanStep,
+    ChatMessage,
+    IntentKind,
     StepEvent,
     TaskRequest,
     TaskResult,
+    ToolCallRecord,
 )
+from app.modules.planner.service.classifier import classify_task
 from app.modules.rag.schemas.rag_schema import SearchRequest
 from app.modules.rag.service.rag_service import get_rag_service
 from app.modules.router.schemas.router_schema import RouteDecision, RouteRequest, TaskType
@@ -55,17 +64,33 @@ except ImportError:  # pragma: no cover
 
 _logger = get_logger(__name__)
 
-_SYSTEM_PROMPT = (
+_CHAT_SYSTEM_PROMPT = (
+    "You are SovereignAI Workbench, an air-gapped enterprise AI assistant running 100% locally. "
+    "Respond concisely, clearly, and helpfully."
+)
+
+_AGENT_SYSTEM_PROMPT = (
     "You are SovereignAI Workbench, an air-gapped enterprise AI assistant. "
-    "Execute the requested step concisely, accurately, and using only local tools and models.\n\n"
-    "You have the following active local tools—use them whenever relevant:\n"
+    "Execute the user's task accurately using only local tools and models.\n\n"
+    "Available local tools (use whichever are equipped for this mode):\n"
     "- rag_search_tool: Search the internal Knowledge Base, SOPs, and engineering manuals.\n"
     "- sandbox_exec_tool: Run and verify Python or bash code in the isolated "
     "--network=none sandbox.\n"
     "- ocr_extract_tool: Extract text from scanned documents, PDFs, or images.\n"
     "- vision_analyze_tool: Analyze diagrams, P&IDs, schematics, or photos.\n"
-    "- generate_document_tool: Create downloadable .docx, .pptx, .xlsx, .md, or .json deliverables."
+    "- generate_document_tool: Create downloadable .docx, .pptx, .xlsx, .md, "
+    "or .json deliverables.\n"
+    "- embed_text_tool: Generate local vector embeddings via Ollama."
 )
+
+_PLAN_SYSTEM_PROMPT = (
+    "You are SovereignAI Workbench in read-only planning mode. "
+    "Analyze the problem, inspect relevant knowledge base docs or attached files using "
+    "read-only tools, and produce a clear, actionable implementation plan without modifying "
+    "state or executing code."
+)
+
+_MAX_IDENTICAL_TOOL_CALLS = 3
 
 
 async def ocr_extract_tool(file_path: str) -> str:
@@ -140,6 +165,22 @@ async def generate_document_tool(
     return result.model_dump()
 
 
+_READ_ONLY_TOOLS: list[Callable[..., Any]] = [
+    rag_search_tool,
+    ocr_extract_tool,
+    vision_analyze_tool,
+]
+
+_ALL_TOOLS: list[Callable[..., Any]] = [
+    rag_search_tool,
+    sandbox_exec_tool,
+    ocr_extract_tool,
+    vision_analyze_tool,
+    generate_document_tool,
+    embed_text_tool,
+]
+
+
 def _build_openai_model(model_id: str, base_url: str) -> Any:
     """Construct a PydanticAI OpenAI-compatible model targeting local Ollama."""
     if _OpenAIModel is None:
@@ -149,284 +190,373 @@ def _build_openai_model(model_id: str, base_url: str) -> Any:
         provider = _OpenAIProvider(base_url=base_url, api_key="ollama")
         return _OpenAIModel(model_id, provider=provider)
 
-    # Compatibility fallback for older pydantic-ai versions without OpenAIProvider.
     return _OpenAIModel(model_id, base_url=base_url, api_key="ollama")  # type: ignore[call-arg]
 
 
 def _summarize(text: str, max_len: int = 240) -> str:
-    """Return a single-line truncated summary for step reporting."""
+    """Return a single-line truncated summary for tool and step reporting."""
     cleaned = " ".join(text.split())
     if len(cleaned) <= max_len:
         return cleaned
     return f"{cleaned[: max_len - 3]}..."
 
 
-@dataclass
-class _LoopContext:
-    """Mutable state carried across StateLoop iterations."""
+def _format_prompt_with_context(
+    prompt: str,
+    history: list[ChatMessage],
+    file_path: str | None = None,
+) -> str:
+    """Format the user prompt with recent conversation history and optional file context."""
+    parts: list[str] = []
+    if history:
+        recent = history[-10:]
+        formatted_history = "\n".join(f"{msg.role.capitalize()}: {msg.content}" for msg in recent)
+        parts.append(f"Recent conversation:\n{formatted_history}")
 
-    task_id: str
-    request: TaskRequest
-    effective_max_steps: int
-    steps: list[PlanStep] = field(default_factory=list)
-    models_used: list[str] = field(default_factory=list)
-    extracted_text: str | None = None
-    last_output: str = ""
-    status: str = "completed"
+    if file_path:
+        parts.append(
+            f"Attached local file: {file_path}\n"
+            "Inspect, OCR, or analyze this file with the appropriate local tool if needed."
+        )
+
+    parts.append(prompt)
+    return "\n\n".join(parts)
 
 
-class StateLoop:
-    """Deterministic Plan -> Route -> Execute -> Verify -> Iterate orchestration loop."""
+class _ToolCallTracker:
+    """Tracks live tool calls, enforces a doom-loop guard, and emits SSE events."""
+
+    def __init__(
+        self,
+        task_id: str,
+        session_id: str,
+        event_queue: asyncio.Queue[StepEvent | None],
+    ) -> None:
+        self._task_id = task_id
+        self._session_id = session_id
+        self._queue = event_queue
+        self.records: list[ToolCallRecord] = []
+        self._last_signature: tuple[str, str] | None = None
+        self._repeat_count = 0
+
+    def wrap(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Wrap an async tool function to stream events and guard against doom loops."""
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            args_dict = dict(bound.arguments)
+            call_id = uuid4().hex[:12]
+            signature = (fn.__name__, json.dumps(args_dict, sort_keys=True, default=str))
+
+            if signature == self._last_signature:
+                self._repeat_count += 1
+            else:
+                self._last_signature = signature
+                self._repeat_count = 1
+
+            await self._queue.put(
+                StepEvent(
+                    event="tool_call",
+                    data={
+                        "task_id": self._task_id,
+                        "session_id": self._session_id,
+                        "call_id": call_id,
+                        "tool_name": fn.__name__,
+                        "args": args_dict,
+                    },
+                )
+            )
+
+            if self._repeat_count > _MAX_IDENTICAL_TOOL_CALLS:
+                summary = (
+                    f"Doom-loop guard: '{fn.__name__}' called more than "
+                    f"{_MAX_IDENTICAL_TOOL_CALLS} consecutive times with identical arguments."
+                )
+                record = ToolCallRecord(
+                    call_id=call_id,
+                    tool_name=fn.__name__,
+                    args=args_dict,
+                    status="blocked",
+                    output_summary=summary,
+                )
+                self.records.append(record)
+                await self._queue.put(
+                    StepEvent(
+                        event="tool_result",
+                        data={
+                            "task_id": self._task_id,
+                            "session_id": self._session_id,
+                            "call_id": call_id,
+                            "tool_name": fn.__name__,
+                            "status": "blocked",
+                            "output_summary": summary,
+                        },
+                    )
+                )
+                return (
+                    f"{summary} Stop repeating this call and synthesize your answer "
+                    "from the information already gathered."
+                )
+
+            try:
+                result = await fn(*args, **kwargs)
+                status = "completed"
+                summary = _summarize(
+                    json.dumps(result, default=str) if not isinstance(result, str) else result
+                )
+            except Exception as exc:
+                status = "failed"
+                summary = _summarize(f"Tool error: {exc}")
+                result = summary
+
+            record = ToolCallRecord(
+                call_id=call_id,
+                tool_name=fn.__name__,
+                args=args_dict,
+                status=status,
+                output_summary=summary,
+            )
+            self.records.append(record)
+            await self._queue.put(
+                StepEvent(
+                    event="tool_result",
+                    data={
+                        "task_id": self._task_id,
+                        "session_id": self._session_id,
+                        "call_id": call_id,
+                        "tool_name": fn.__name__,
+                        "status": status,
+                        "output_summary": summary,
+                    },
+                )
+            )
+            return result
+
+        return _wrapped
+
+
+class SessionLoop:
+    """OpenCode-style session loop supporting fast chat and tool-equipped agent runs."""
 
     def __init__(self, harness: WorkbenchHarness) -> None:
-        """Bind the state loop to its parent :class:`WorkbenchHarness`."""
+        """Bind the session loop to its parent :class:`WorkbenchHarness`."""
         self._harness = harness
 
-    def plan_step(
-        self, step_number: int, ctx: _LoopContext
-    ) -> tuple[str, str, TaskType | None, bool]:
-        """Plan the next action, prompt, optional task hint, and image flag."""
-        if step_number == 1 and ctx.request.file_path and ctx.extracted_text is None:
-            return (
-                "ocr_extract",
-                f"Extract text from file '{ctx.request.file_path}' for task: {ctx.request.prompt}",
-                "ocr",
-                True,
-            )
+    def _ensure_session(self, req: TaskRequest) -> tuple[str, list[ChatMessage]]:
+        """Resolve or create the session in SQLite and return ``(session_id, history)``."""
+        repo = self._harness.session_repo
+        if req.session_id:
+            existing = repo.get_session(req.session_id)
+            if existing is not None:
+                history = req.history or [
+                    ChatMessage(role=msg.role, content=msg.content) for msg in existing.messages
+                ]
+                return existing.id, history
+            created = repo.create_session(mode=req.mode, session_id=req.session_id)
+            return created.id, list(req.history)
 
-        history_block = ""
-        if ctx.request.history:
-            recent = ctx.request.history[-6:]
-            formatted = "\n".join(f"{msg.role.capitalize()}: {msg.content}" for msg in recent)
-            history_block = f"Recent conversation:\n{formatted}\n\n"
+        created = repo.create_session(mode=req.mode)
+        return created.id, list(req.history)
 
-        if ctx.extracted_text is not None:
-            prompt = (
-                f"{history_block}"
-                f"User request: {ctx.request.prompt}\n\n"
-                f"Extracted document text:\n{ctx.extracted_text}"
-            )
-            return ("synthesize_with_context", prompt, None, False)
-
-        prompt = f"{history_block}{ctx.request.prompt}" if history_block else ctx.request.prompt
-        return ("execute_task", prompt, None, False)
-
-    def route_step(
+    def _select_model(
         self,
-        step_number: int,
-        action: str,
         prompt: str,
-        task_hint: TaskType | None,
-        has_image: bool,
-        ctx: _LoopContext,
+        intent: IntentKind,
+        task_type: str,
+        has_file: bool,
     ) -> RouteDecision:
-        """Select the optimal local model, assert local egress, and record audit telemetry."""
+        """Select the optimal local model via :class:`ModelRouterService`."""
         settings = get_settings()
-        egress_monitor = get_egress_monitor()
-        egress_monitor.assert_local_url(settings.ollama_base_url)
+        get_egress_monitor().assert_local_url(settings.ollama_base_url)
 
-        decision = get_router_service().select_model(
-            RouteRequest(prompt=prompt, task_hint=task_hint, has_image=has_image)
+        router = get_router_service()
+        if intent == "chat":
+            return router.select_model(RouteRequest(prompt=prompt, task_hint="routing"))
+
+        hint: TaskType | None = None
+        valid_task_types = (
+            "routing",
+            "summarization",
+            "planning",
+            "coding",
+            "vision",
+            "ocr",
+            "embeddings",
         )
+        if task_type in valid_task_types:
+            hint = cast(TaskType, task_type)
+        decision = router.select_model(
+            RouteRequest(prompt=prompt, task_hint=hint, has_image=has_file)
+        )
+        # Non-chat specialized models (paddleocr, nomic-embed-text) cannot serve LLM chat turns;
+        # use the lightweight resident LLM while keeping OCR/embedding tools available.
+        if decision.model_id in ("paddleocr", "nomic-embed-text"):
+            return router.select_model(RouteRequest(prompt=prompt, task_hint="routing"))
+        return decision
+
+    async def run(self, req: TaskRequest) -> AsyncIterator[StepEvent]:
+        """Execute a chat or agentic turn and stream :class:`StepEvent` items."""
+        task_id = uuid4().hex
+        session_id, history = self._ensure_session(req)
+        repo = self._harness.session_repo
+
+        has_file = req.file_path is not None
+        intent, task_type = classify_task(req.prompt, req.mode, has_file=has_file)
+        decision = self._select_model(req.prompt, intent, task_type, has_file=has_file)
+
         get_audit_service().record_event(
-            action="route_step",
+            action="session_routed",
             module="planner",
             actor="workbench_harness",
             status="success",
             details={
-                "task_id": ctx.task_id,
-                "step_number": step_number,
-                "action": action,
+                "task_id": task_id,
+                "session_id": session_id,
+                "mode": req.mode,
+                "intent": intent,
                 "task_type": decision.task_type,
                 "model_id": decision.model_id,
-                "rationale": decision.rationale,
             },
-        )
-        return decision
-
-    async def execute_step(
-        self,
-        action: str,
-        prompt: str,
-        decision: RouteDecision,
-        ctx: _LoopContext,
-    ) -> str:
-        """Execute a routed step via local OCR, embeddings, or PydanticAI agent."""
-        if decision.task_type == "ocr" and ctx.request.file_path:
-            text = await ocr_extract_tool(ctx.request.file_path)
-            ctx.extracted_text = text
-            return text
-
-        if decision.task_type == "vision" and ctx.request.file_path:
-            return await vision_analyze_tool(ctx.request.file_path, prompt)
-
-        if decision.task_type == "embeddings":
-            result = await embed_text_tool([prompt], model=decision.model_id)
-            return (
-                f"Generated {result['count']} embedding(s) "
-                f"with {result['model']} (dim={result['dimensions']})."
-            )
-
-        return await self._harness.run_agent_prompt(model_id=decision.model_id, prompt=prompt)
-
-    def verify_step(
-        self,
-        step_number: int,
-        action: str,
-        output: str,
-        ctx: _LoopContext,
-    ) -> bool:
-        """Verify whether the step output completes the user request."""
-        if not output.strip():
-            return False
-
-        # After OCR extraction, iterate once more to synthesize the user's prompt if steps remain.
-        if action == "ocr_extract" and step_number < ctx.effective_max_steps:
-            return False
-
-        return True
-
-    async def run(self, req: TaskRequest) -> AsyncIterator[StepEvent]:
-        """Execute the full StateLoop, yielding structured :class:`StepEvent` items."""
-        settings = get_settings()
-        effective_max_steps = min(req.max_steps, settings.max_agent_steps)
-        ctx = _LoopContext(
-            task_id=uuid4().hex,
-            request=req,
-            effective_max_steps=effective_max_steps,
         )
 
         yield StepEvent(
-            event="task_started",
+            event="session_started",
             data={
-                "task_id": ctx.task_id,
-                "max_steps": effective_max_steps,
-                "has_file": req.file_path is not None,
+                "session_id": session_id,
+                "task_id": task_id,
+                "mode": req.mode,
+                "intent": intent,
+                "model_id": decision.model_id,
             },
         )
 
-        for step_number in range(1, effective_max_steps + 1):
-            action, step_prompt, task_hint, has_image = self.plan_step(step_number, ctx)
-            yield StepEvent(
-                event="step_planned",
-                data={
-                    "task_id": ctx.task_id,
-                    "step_number": step_number,
-                    "action": action,
-                },
-            )
+        repo.append_message(
+            session_id=session_id,
+            role="user",
+            content=req.prompt,
+            intent=intent,
+        )
+        repo.update_session_title_if_default(session_id, req.prompt)
 
-            decision = self.route_step(
-                step_number=step_number,
-                action=action,
-                prompt=step_prompt,
-                task_hint=task_hint,
-                has_image=has_image,
-                ctx=ctx,
-            )
-            if decision.model_id not in ctx.models_used:
-                ctx.models_used.append(decision.model_id)
+        status = "completed"
+        final_output = ""
+        tool_calls: list[ToolCallRecord] = []
 
-            yield StepEvent(
-                event="step_routed",
-                data={
-                    "task_id": ctx.task_id,
-                    "step_number": step_number,
-                    "task_type": decision.task_type,
-                    "model_id": decision.model_id,
-                    "rationale": decision.rationale,
-                },
-            )
-
-            step_status = "completed"
+        if intent == "chat":
+            prompt_text = _format_prompt_with_context(req.prompt, history)
             try:
-                output = await self.execute_step(action, step_prompt, decision, ctx)
-                ctx.last_output = output
+                final_output = await self._harness.run_agent_prompt(
+                    model_id=decision.model_id,
+                    prompt=prompt_text,
+                    tools=[],
+                    system_prompt=_CHAT_SYSTEM_PROMPT,
+                )
             except ValueError:
-                # Propagate egress/validation errors immediately without masking them.
                 raise
             except Exception as exc:
-                step_status = "failed"
-                ctx.status = "failed"
-                output = f"Step execution error: {exc}"
-                ctx.last_output = output
-                _logger.warning(f"Step {step_number} failed for task {ctx.task_id}: {exc}")
-
-            plan_step = PlanStep(
-                step_number=step_number,
-                action=action,
-                task_type=decision.task_type,
-                model_id=decision.model_id,
-                status=step_status,
-                output_summary=_summarize(output),
+                status = "failed"
+                final_output = f"Chat execution error: {exc}"
+                _logger.warning(f"Chat task {task_id} failed: {exc}")
+        else:
+            event_queue: asyncio.Queue[StepEvent | None] = asyncio.Queue()
+            tracker = _ToolCallTracker(
+                task_id=task_id,
+                session_id=session_id,
+                event_queue=event_queue,
             )
-            ctx.steps.append(plan_step)
+            base_tools = _READ_ONLY_TOOLS if req.mode == "plan" else _ALL_TOOLS
+            wrapped_tools = [tracker.wrap(tool) for tool in base_tools]
+            system_prompt = _PLAN_SYSTEM_PROMPT if req.mode == "plan" else _AGENT_SYSTEM_PROMPT
+            prompt_text = _format_prompt_with_context(req.prompt, history, file_path=req.file_path)
 
-            yield StepEvent(
-                event="step_executed",
-                data={
-                    "task_id": ctx.task_id,
-                    "step": plan_step.model_dump(),
-                },
-            )
+            async def _execute_agent() -> str:
+                try:
+                    return await self._harness.run_agent_prompt(
+                        model_id=decision.model_id,
+                        prompt=prompt_text,
+                        tools=wrapped_tools,
+                        system_prompt=system_prompt,
+                    )
+                finally:
+                    await event_queue.put(None)
 
-            if step_status == "failed":
-                get_audit_service().record_event(
-                    action="execute_step",
-                    module="planner",
-                    actor="workbench_harness",
-                    status="error",
-                    details={"task_id": ctx.task_id, "step_number": step_number, "error": output},
-                )
-                break
+            agent_task = asyncio.create_task(_execute_agent())
+            while True:
+                queued_event = await event_queue.get()
+                if queued_event is None:
+                    break
+                yield queued_event
 
-            verified = self.verify_step(step_number, action, output, ctx)
-            get_audit_service().record_event(
-                action="verify_step",
-                module="planner",
-                actor="workbench_harness",
-                status="success",
-                details={
-                    "task_id": ctx.task_id,
-                    "step_number": step_number,
-                    "verified": verified,
-                },
-            )
-            yield StepEvent(
-                event="step_verified",
-                data={
-                    "task_id": ctx.task_id,
-                    "step_number": step_number,
-                    "verified": verified,
-                },
-            )
+            try:
+                final_output = await agent_task
+            except ValueError:
+                raise
+            except Exception as exc:
+                status = "failed"
+                final_output = f"Agent execution error: {exc}"
+                _logger.warning(f"Agent task {task_id} failed: {exc}")
 
-            if verified:
-                break
+            tool_calls = tracker.records
+
+        repo.append_message(
+            session_id=session_id,
+            role="assistant",
+            content=final_output,
+            model_id=decision.model_id,
+            intent=intent,
+            tool_calls=tool_calls,
+        )
+
+        get_audit_service().record_event(
+            action="task_completed",
+            module="planner",
+            actor="workbench_harness",
+            status="success" if status == "completed" else "error",
+            details={
+                "task_id": task_id,
+                "session_id": session_id,
+                "intent": intent,
+                "model_id": decision.model_id,
+                "tool_call_count": len(tool_calls),
+            },
+        )
 
         egress_stats = get_egress_monitor().get_stats()
         result = TaskResult(
-            task_id=ctx.task_id,
-            status=ctx.status,
-            final_output=ctx.last_output,
-            steps=ctx.steps,
-            models_used=ctx.models_used,
+            task_id=task_id,
+            session_id=session_id,
+            status=status,
+            mode=req.mode,
+            intent=intent,
+            final_output=final_output,
+            tool_calls=tool_calls,
+            models_used=[decision.model_id],
             external_calls=int(egress_stats["external_calls"]),
         )
         yield StepEvent(event="task_completed", data=result.model_dump())
 
 
 class WorkbenchHarness:
-    """Multi-agent orchestration harness using PydanticAI and :class:`StateLoop`."""
+    """Multi-agent orchestration harness using PydanticAI and :class:`SessionLoop`."""
 
-    def __init__(self) -> None:
-        """Initialize agent cache and StateLoop."""
+    def __init__(self, session_repo: SessionRepository | None = None) -> None:
+        """Initialize agent cache, session repository, and SessionLoop."""
         self._agents: dict[str, Any] = {}
-        self._state_loop = StateLoop(self)
+        self.session_repo = session_repo or get_session_repository()
+        self._session_loop = SessionLoop(self)
 
-    def build_agent(self, model_id: str) -> Any:
-        """Build or return a cached PydanticAI Agent bound to local Ollama."""
-        if model_id in self._agents:
+    def build_agent(
+        self,
+        model_id: str,
+        tools: list[Any] | None = None,
+        system_prompt: str | None = None,
+    ) -> Any:
+        """Build or return a PydanticAI Agent bound to local Ollama."""
+        use_cache = tools is None and system_prompt is None
+        if use_cache and model_id in self._agents:
             return self._agents[model_id]
 
         if Agent is None:
@@ -436,27 +566,32 @@ class WorkbenchHarness:
         get_egress_monitor().assert_local_url(settings.ollama_base_url)
 
         model = _build_openai_model(model_id=model_id, base_url=settings.ollama_base_url)
-        agent: Any = Agent(model=model, system_prompt=_SYSTEM_PROMPT)
+        effective_prompt = system_prompt if system_prompt is not None else _AGENT_SYSTEM_PROMPT
+        agent: Any = Agent(model=model, system_prompt=effective_prompt)
 
+        equipped_tools = _ALL_TOOLS if tools is None else tools
         if hasattr(agent, "tool_plain"):
-            agent.tool_plain(ocr_extract_tool)
-            agent.tool_plain(embed_text_tool)
-            agent.tool_plain(vision_analyze_tool)
-            agent.tool_plain(rag_search_tool)
-            agent.tool_plain(sandbox_exec_tool)
-            agent.tool_plain(generate_document_tool)
+            for tool_fn in equipped_tools:
+                agent.tool_plain(tool_fn)
 
-        self._agents[model_id] = agent
+        if use_cache:
+            self._agents[model_id] = agent
         return agent
 
-    async def run_agent_prompt(self, model_id: str, prompt: str) -> str:
+    async def run_agent_prompt(
+        self,
+        model_id: str,
+        prompt: str,
+        tools: list[Any] | None = None,
+        system_prompt: str | None = None,
+    ) -> str:
         """Execute a prompt against the local PydanticAI agent."""
         settings = get_settings()
         egress_monitor = get_egress_monitor()
         egress_monitor.assert_local_url(settings.ollama_base_url)
         egress_monitor.record_local_call(settings.ollama_base_url)
 
-        agent = self.build_agent(model_id)
+        agent = self.build_agent(model_id, tools=tools, system_prompt=system_prompt)
         result = await agent.run(prompt)
         output = getattr(result, "output", None)
         if output is None:
@@ -464,19 +599,19 @@ class WorkbenchHarness:
         return str(output)
 
     async def stream_task(self, req: TaskRequest) -> AsyncIterator[StepEvent]:
-        """Stream :class:`StepEvent` updates as the StateLoop executes *req*."""
-        async for event in self._state_loop.run(req):
+        """Stream :class:`StepEvent` updates as the SessionLoop executes *req*."""
+        async for event in self._session_loop.run(req):
             yield event
 
     async def run_task(self, req: TaskRequest) -> TaskResult:
-        """Run *req* to completion through the StateLoop and return :class:`TaskResult`."""
+        """Run *req* to completion through the SessionLoop and return :class:`TaskResult`."""
         final_payload: dict[str, Any] | None = None
         async for event in self.stream_task(req):
             if event.event == "task_completed":
                 final_payload = event.data
 
         if final_payload is None:  # pragma: no cover - defensive guard
-            raise RuntimeError("StateLoop exited without emitting task_completed")
+            raise RuntimeError("SessionLoop exited without emitting task_completed")
         return TaskResult.model_validate(final_payload)
 
 

@@ -15,11 +15,11 @@ import {
   Copy,
   Eye,
   Paperclip,
-  Route,
   ScanText,
   Sparkles,
   Square,
   User,
+  Wrench,
   X,
 } from "lucide-react";
 import { ModelBadge } from "../components/ModelBadge";
@@ -27,7 +27,19 @@ import { StepTimeline } from "../components/StepTimeline";
 import { useWorkbenchStream } from "../hooks/useWorkbenchStream";
 import { analyzeVision, extractOcr } from "../services/toolsService";
 import { useWorkbenchStore } from "../store/workbenchStore";
-import type { ChatMessage, PlanStep, ThreadMessage } from "../types/api";
+import type {
+  AgentMode,
+  ChatMessage,
+  ThreadMessage,
+  ToolCallRecord,
+} from "../types/api";
+
+const AGENT_MODES: Array<{ value: AgentMode; label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "chat", label: "Chat" },
+  { value: "build", label: "Build" },
+  { value: "plan", label: "Plan" },
+];
 
 const STARTER_PROMPTS = [
   "Search the Knowledge Base for SOP procedures",
@@ -123,29 +135,28 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
   );
 }
 
-function CompletedExecutionCard({
-  messageId,
-  steps,
+function CompletedToolActivityCard({
+  toolCalls,
   modelsUsed,
   externalCalls,
 }: {
-  messageId: string;
-  steps: PlanStep[];
+  toolCalls: ToolCallRecord[];
   modelsUsed?: string[];
   externalCalls?: number;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const models =
-    modelsUsed && modelsUsed.length > 0
-      ? modelsUsed
-      : Array.from(new Set(steps.map((s) => s.model_id).filter(Boolean)));
+  if (toolCalls.length === 0) {
+    return null;
+  }
+
+  const models = modelsUsed ?? [];
 
   return (
     <div className="rounded-xl border border-slate-800/90 bg-[#0b1120]">
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs transition hover:bg-slate-900/60"
+        className="flex w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition hover:bg-slate-900/60"
       >
         <div className="flex flex-wrap items-center gap-2">
           {expanded ? (
@@ -153,13 +164,8 @@ function CompletedExecutionCard({
           ) : (
             <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
           )}
-          <Route className="h-3.5 w-3.5 text-cyan-400" />
-          <span className="font-medium text-slate-200">
-            Agent Execution &amp; Model Routing
-          </span>
-          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-            Plan → Route → Execute → Verify
-          </span>
+          <Wrench className="h-3.5 w-3.5 text-cyan-400" />
+          <span className="font-medium text-slate-200">Tool Activity</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -167,7 +173,7 @@ function CompletedExecutionCard({
             <ModelBadge key={modelId} modelId={modelId} />
           ))}
           <span className="font-mono text-[11px] text-slate-400">
-            {steps.length} step{steps.length === 1 ? "" : "s"} ·{" "}
+            {toolCalls.length} {toolCalls.length === 1 ? "call" : "calls"} ·{" "}
             {externalCalls ?? 0} external
           </span>
         </div>
@@ -175,20 +181,7 @@ function CompletedExecutionCard({
 
       {expanded && (
         <div className="border-t border-slate-800/80 p-3">
-          <StepTimeline
-            events={[{ event: "task_completed", data: {} }]}
-            steps={steps}
-            progress={{
-              taskId: messageId,
-              maxSteps: steps.length,
-              currentStepNumber: null,
-              currentAction: null,
-              currentModelId: null,
-              currentTaskType: null,
-              lastVerified: true,
-            }}
-            isStreaming={false}
-          />
+          <StepTimeline toolCalls={toolCalls} isStreaming={false} />
         </div>
       )}
     </div>
@@ -201,21 +194,24 @@ export function WorkbenchPage() {
     state,
     refreshTelemetry,
     appendMessage,
+    setThreadSessionId,
     updateLastAssistantMessage,
   } = useWorkbenchStore();
 
   const {
     isStreaming,
     events,
-    steps,
+    toolCalls,
     result,
     error,
-    progress,
+    sessionId,
+    activeModelId,
     startStream,
     cancelStream,
   } = useWorkbenchStream();
 
   const [prompt, setPrompt] = useState("");
+  const [agentMode, setAgentMode] = useState<AgentMode>("auto");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [visionMode, setVisionMode] = useState<"ocr" | "vision">("ocr");
   const [analyzingFile, setAnalyzingFile] = useState(false);
@@ -241,6 +237,14 @@ export function WorkbenchPage() {
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [prompt]);
 
+  // Persist backend session_id on the active thread as soon as it arrives
+  useEffect(() => {
+    const targetThreadId = streamingThreadRef.current;
+    if (targetThreadId && sessionId) {
+      setThreadSessionId(targetThreadId, sessionId);
+    }
+  }, [sessionId, setThreadSessionId]);
+
   // Sync streaming events & final result into the active thread's assistant message
   useEffect(() => {
     const targetThreadId = streamingThreadRef.current;
@@ -249,10 +253,15 @@ export function WorkbenchPage() {
     if (result) {
       updateLastAssistantMessage(targetThreadId, {
         content: result.final_output,
-        steps: result.steps,
+        toolCalls: result.tool_calls,
         modelsUsed: result.models_used,
+        intent: result.intent,
+        mode: result.mode,
         externalCalls: result.external_calls,
       });
+      if (result.session_id) {
+        setThreadSessionId(targetThreadId, result.session_id);
+      }
       if (!isStreaming) {
         streamingThreadRef.current = null;
         void refreshTelemetry();
@@ -268,10 +277,18 @@ export function WorkbenchPage() {
       return;
     }
 
-    if (steps.length > 0) {
-      updateLastAssistantMessage(targetThreadId, { steps });
+    if (toolCalls.length > 0) {
+      updateLastAssistantMessage(targetThreadId, { toolCalls });
     }
-  }, [result, steps, error, isStreaming, updateLastAssistantMessage, refreshTelemetry]);
+  }, [
+    result,
+    toolCalls,
+    error,
+    isStreaming,
+    updateLastAssistantMessage,
+    setThreadSessionId,
+    refreshTelemetry,
+  ]);
 
   // Scroll conversation stream to latest message
   useEffect(() => {
@@ -345,7 +362,8 @@ export function WorkbenchPage() {
       role: "assistant",
       content: "",
       createdAt: now,
-      steps: [],
+      mode: agentMode,
+      toolCalls: [],
       modelsUsed: [],
     };
 
@@ -357,6 +375,8 @@ export function WorkbenchPage() {
     streamingThreadRef.current = activeThread.id;
     await startStream({
       prompt: enrichedPrompt,
+      session_id: activeThread.sessionId ?? null,
+      mode: agentMode,
       max_steps: 4,
       history,
     });
@@ -437,6 +457,9 @@ export function WorkbenchPage() {
               }
 
               const blocks = msg.content ? parseMessageBlocks(msg.content) : [];
+              const displayModelId = isLastAssistant
+                ? activeModelId
+                : msg.modelsUsed?.[0] ?? null;
 
               return (
                 <div key={msg.id} className="space-y-3">
@@ -445,24 +468,28 @@ export function WorkbenchPage() {
                       <Bot className="h-3.5 w-3.5" />
                     </div>
                     <span className="text-slate-200">SovereignAI</span>
-                    {isLastAssistant && progress.currentModelId && (
-                      <ModelBadge modelId={progress.currentModelId} />
-                    )}
+                    {displayModelId && <ModelBadge modelId={displayModelId} />}
                   </div>
 
                   {isLastAssistant ? (
-                    <StepTimeline
-                      events={events}
-                      steps={steps}
-                      progress={progress}
-                      isStreaming={isStreaming}
-                    />
+                    toolCalls.length > 0 ? (
+                      <StepTimeline
+                        toolCalls={toolCalls}
+                        isStreaming={isStreaming}
+                        activeModelId={activeModelId}
+                      />
+                    ) : (
+                      blocks.length === 0 && (
+                        <div className="flex items-center gap-2 pl-8 text-xs text-slate-400">
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-400" />
+                          <span>Thinking...</span>
+                        </div>
+                      )
+                    )
                   ) : (
-                    msg.steps &&
-                    msg.steps.length > 0 && (
-                      <CompletedExecutionCard
-                        messageId={msg.id}
-                        steps={msg.steps}
+                    (msg.toolCalls?.length ?? 0) > 0 && (
+                      <CompletedToolActivityCard
+                        toolCalls={msg.toolCalls ?? []}
                         modelsUsed={msg.modelsUsed}
                         externalCalls={msg.externalCalls}
                       />
@@ -564,8 +591,29 @@ export function WorkbenchPage() {
               className="max-h-48 w-full resize-none bg-transparent px-2 py-1.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
             />
 
-            <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-800/70 pt-2">
-              <div className="flex items-center gap-2">
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="Agent mode"
+                  className="inline-flex rounded-lg border border-slate-800 bg-slate-950/90 p-0.5 text-[11px]"
+                >
+                  {AGENT_MODES.map((m) => (
+                    <button
+                      key={m.value}
+                      type="button"
+                      onClick={() => setAgentMode(m.value)}
+                      className={`rounded-md px-2 py-1 font-medium transition ${
+                        agentMode === m.value
+                          ? "bg-cyan-500/20 text-cyan-300"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:text-slate-100">
                   <Paperclip className="h-3.5 w-3.5 text-cyan-400" />
                   <span>Attach Image</span>

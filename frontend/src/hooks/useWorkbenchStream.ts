@@ -1,43 +1,38 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import { streamTask } from "../services/workbenchService";
-import type { PlanStep, StepEvent, TaskRequest, TaskResult } from "../types/api";
-
-export interface StreamProgress {
-  taskId: string | null;
-  maxSteps: number | null;
-  currentStepNumber: number | null;
-  currentAction: string | null;
-  currentModelId: string | null;
-  currentTaskType: string | null;
-  lastVerified: boolean | null;
-}
+import type {
+  AgentMode,
+  IntentKind,
+  StepEvent,
+  TaskRequest,
+  TaskResult,
+  ToolCallRecord,
+} from "../types/api";
 
 export interface UseWorkbenchStreamState {
   isStreaming: boolean;
   events: StepEvent[];
-  steps: PlanStep[];
+  toolCalls: ToolCallRecord[];
   result: TaskResult | null;
   error: string | null;
-  progress: StreamProgress;
+  sessionId: string | null;
+  taskId: string | null;
+  activeModelId: string | null;
+  activeIntent: IntentKind | null;
+  activeMode: AgentMode | null;
 }
-
-const initialProgress: StreamProgress = {
-  taskId: null,
-  maxSteps: null,
-  currentStepNumber: null,
-  currentAction: null,
-  currentModelId: null,
-  currentTaskType: null,
-  lastVerified: null,
-};
 
 const initialStreamState: UseWorkbenchStreamState = {
   isStreaming: false,
   events: [],
-  steps: [],
+  toolCalls: [],
   result: null,
   error: null,
-  progress: initialProgress,
+  sessionId: null,
+  taskId: null,
+  activeModelId: null,
+  activeIntent: null,
+  activeMode: null,
 };
 
 type StreamAction =
@@ -51,27 +46,25 @@ function asString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
-function asNumber(value: unknown): number | null {
-  return typeof value === "number" ? value : null;
-}
-
-function asBoolean(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null;
-}
-
-function isPlanStep(value: unknown): value is PlanStep {
-  if (value === null || typeof value !== "object") {
-    return false;
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
   }
-  const c = value as Record<string, unknown>;
-  return (
-    typeof c.step_number === "number" &&
-    typeof c.action === "string" &&
-    typeof c.task_type === "string" &&
-    typeof c.model_id === "string" &&
-    typeof c.status === "string" &&
-    typeof c.output_summary === "string"
-  );
+  return {};
+}
+
+function asAgentMode(value: unknown): AgentMode | null {
+  if (value === "auto" || value === "chat" || value === "build" || value === "plan") {
+    return value;
+  }
+  return null;
+}
+
+function asIntentKind(value: unknown): IntentKind | null {
+  if (value === "chat" || value === "agent") {
+    return value;
+  }
+  return null;
 }
 
 function isTaskResult(value: unknown): value is TaskResult {
@@ -83,8 +76,21 @@ function isTaskResult(value: unknown): value is TaskResult {
     typeof c.task_id === "string" &&
     typeof c.status === "string" &&
     typeof c.final_output === "string" &&
-    Array.isArray(c.steps)
+    Array.isArray(c.tool_calls)
   );
+}
+
+function upsertToolCall(
+  toolCalls: ToolCallRecord[],
+  incoming: ToolCallRecord,
+): ToolCallRecord[] {
+  const index = toolCalls.findIndex((item) => item.call_id === incoming.call_id);
+  if (index === -1) {
+    return [...toolCalls, incoming];
+  }
+  const next = [...toolCalls];
+  next[index] = { ...next[index], ...incoming };
+  return next;
 }
 
 function streamReducer(
@@ -100,44 +106,71 @@ function streamReducer(
     case "EVENT": {
       const ev = action.payload;
       const nextEvents = [...state.events, ev];
-      let nextSteps = state.steps;
+      let nextToolCalls = state.toolCalls;
       let nextResult = state.result;
-      const nextProgress = { ...state.progress };
+      let nextError = state.error;
+      let nextSessionId = state.sessionId;
+      let nextTaskId = state.taskId;
+      let nextModelId = state.activeModelId;
+      let nextIntent = state.activeIntent;
+      let nextMode = state.activeMode;
+      let nextStreaming = state.isStreaming;
 
       switch (ev.event) {
-        case "task_started":
-          nextProgress.taskId = asString(ev.data.task_id) ?? nextProgress.taskId;
-          nextProgress.maxSteps = asNumber(ev.data.max_steps) ?? nextProgress.maxSteps;
+        case "session_started":
+          nextSessionId = asString(ev.data.session_id) ?? nextSessionId;
+          nextTaskId = asString(ev.data.task_id) ?? nextTaskId;
+          nextMode = asAgentMode(ev.data.mode) ?? nextMode;
+          nextIntent = asIntentKind(ev.data.intent) ?? nextIntent;
+          nextModelId = asString(ev.data.model_id) ?? nextModelId;
           break;
-        case "step_planned":
-          nextProgress.currentStepNumber =
-            asNumber(ev.data.step_number) ?? nextProgress.currentStepNumber;
-          nextProgress.currentAction =
-            asString(ev.data.action) ?? nextProgress.currentAction;
-          nextProgress.lastVerified = null;
-          break;
-        case "step_routed":
-          nextProgress.currentStepNumber =
-            asNumber(ev.data.step_number) ?? nextProgress.currentStepNumber;
-          nextProgress.currentTaskType =
-            asString(ev.data.task_type) ?? nextProgress.currentTaskType;
-          nextProgress.currentModelId =
-            asString(ev.data.model_id) ?? nextProgress.currentModelId;
-          break;
-        case "step_executed":
-          if (isPlanStep(ev.data.step)) {
-            nextSteps = [...state.steps, ev.data.step];
+        case "tool_call": {
+          const callId = asString(ev.data.call_id);
+          const toolName = asString(ev.data.tool_name);
+          if (callId && toolName) {
+            nextToolCalls = upsertToolCall(nextToolCalls, {
+              call_id: callId,
+              tool_name: toolName,
+              args: asRecord(ev.data.args),
+              status: "running",
+              output_summary: "",
+            });
           }
           break;
-        case "step_verified":
-          nextProgress.lastVerified = asBoolean(ev.data.verified);
+        }
+        case "tool_result": {
+          const callId = asString(ev.data.call_id);
+          const toolName = asString(ev.data.tool_name) ?? "tool";
+          const status = asString(ev.data.status) ?? "completed";
+          const outputSummary = asString(ev.data.output_summary) ?? "";
+          if (callId) {
+            const existing = nextToolCalls.find((t) => t.call_id === callId);
+            nextToolCalls = upsertToolCall(nextToolCalls, {
+              call_id: callId,
+              tool_name: existing?.tool_name ?? toolName,
+              args: existing?.args ?? {},
+              status,
+              output_summary: outputSummary,
+            });
+          }
           break;
+        }
         case "task_completed":
           if (isTaskResult(ev.data)) {
             nextResult = ev.data;
-            nextSteps = ev.data.steps;
-            nextProgress.taskId = ev.data.task_id;
+            nextToolCalls = ev.data.tool_calls;
+            nextSessionId = ev.data.session_id || nextSessionId;
+            nextTaskId = ev.data.task_id;
+            nextMode = ev.data.mode ?? nextMode;
+            nextIntent = ev.data.intent ?? nextIntent;
+            if (ev.data.models_used.length > 0) {
+              nextModelId = ev.data.models_used[0];
+            }
           }
+          break;
+        case "task_error":
+          nextError = asString(ev.data.error) ?? "Task execution failed.";
+          nextStreaming = false;
           break;
         default:
           break;
@@ -145,10 +178,16 @@ function streamReducer(
 
       return {
         ...state,
+        isStreaming: nextStreaming,
         events: nextEvents,
-        steps: nextSteps,
+        toolCalls: nextToolCalls,
         result: nextResult,
-        progress: nextProgress,
+        error: nextError,
+        sessionId: nextSessionId,
+        taskId: nextTaskId,
+        activeModelId: nextModelId,
+        activeIntent: nextIntent,
+        activeMode: nextMode,
       };
     }
     case "COMPLETE":
@@ -176,7 +215,7 @@ export interface UseWorkbenchStreamReturn extends UseWorkbenchStreamState {
 }
 
 /**
- * React hook for streaming multi-step StateLoop events from POST /api/v1/tasks/stream.
+ * React hook for streaming agentic harness events from POST /api/v1/tasks/stream.
  */
 export function useWorkbenchStream(): UseWorkbenchStreamReturn {
   const [state, dispatch] = useReducer(streamReducer, initialStreamState);

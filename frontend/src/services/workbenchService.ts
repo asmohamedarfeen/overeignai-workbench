@@ -1,8 +1,11 @@
 import type {
+  AgentMode,
   HealthResponse,
   ModelInfo,
   RouteDecision,
   RouteRequest,
+  SessionDetail,
+  SessionInfo,
   StepEvent,
   TaskRequest,
   TaskResult,
@@ -119,5 +122,40 @@ export function listModels(): Promise<ModelInfo[]> {
 export function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/health", {
     method: "GET",
+  });
+}
+
+/** List persisted agent sessions from the backend. */
+export function listSessions(): Promise<SessionInfo[]> {
+  return requestJson<SessionInfo[]>("/api/v1/sessions", {
+    method: "GET",
+  });
+}
+
+/** Create a new persisted agent session on the backend. */
+export function createSession(
+  title?: string,
+  mode?: AgentMode,
+): Promise<SessionInfo> {
+  return requestJson<SessionInfo>("/api/v1/sessions", {
+    method: "POST",
+    body: JSON.stringify({
+      ...(title ? { title } : {}),
+      ...(mode ? { mode } : {}),
+    }),
+  });
+}
+
+/** Fetch full session details and message history by session ID. */
+export function getSession(sessionId: string): Promise<SessionDetail> {
+  return requestJson<SessionDetail>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "GET",
+  });
+}
+
+/** Delete a persisted session by session ID. */
+export function deleteSession(sessionId: string): Promise<void> {
+  return requestJson<void>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
   });
 }

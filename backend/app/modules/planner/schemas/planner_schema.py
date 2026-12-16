@@ -1,8 +1,11 @@
-"""Request, step, event, and result schemas for the Workbench planner harness."""
+"""Request, event, session, and result schemas for the Workbench planner harness."""
 
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+AgentMode = Literal["auto", "chat", "build", "plan"]
+IntentKind = Literal["chat", "agent"]
 
 
 class ChatMessage(BaseModel):
@@ -13,18 +16,26 @@ class ChatMessage(BaseModel):
 
 
 class TaskRequest(BaseModel):
-    """Input payload for executing a multi-step local agent task."""
+    """Input payload for executing a local chat or agentic task."""
 
     prompt: str = Field(..., min_length=1, description="User instruction or task prompt.")
+    session_id: str | None = Field(
+        default=None,
+        description="Optional session ID to continue an existing conversation.",
+    )
+    mode: AgentMode = Field(
+        default="auto",
+        description="Execution mode: auto, chat, build, or plan.",
+    )
     file_path: str | None = Field(
         default=None,
         description="Optional local file path for OCR or document processing.",
     )
     max_steps: int = Field(
-        default=5,
+        default=6,
         ge=1,
         le=20,
-        description="Maximum number of StateLoop iterations allowed.",
+        description="Maximum number of agent steps allowed.",
     )
     history: list[ChatMessage] = Field(
         default_factory=list,
@@ -32,21 +43,29 @@ class TaskRequest(BaseModel):
     )
 
 
-class PlanStep(BaseModel):
-    """Structured record of a single executed StateLoop step."""
+class ToolCallRecord(BaseModel):
+    """Structured record of a single tool invocation during a session."""
 
-    step_number: int = Field(..., ge=1, description="1-based step index.")
-    action: str = Field(..., description="Planned action name for this step.")
-    task_type: str = Field(..., description="Classified router task type.")
-    model_id: str = Field(..., description="Local model identifier selected for this step.")
-    status: str = Field(..., description="Execution status (e.g. completed, failed).")
-    output_summary: str = Field(..., description="Concise summary of the step output.")
+    call_id: str = Field(..., description="Unique identifier for the tool call.")
+    tool_name: str = Field(..., description="Name of the invoked local tool.")
+    args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Arguments passed to the tool.",
+    )
+    status: str = Field(
+        default="completed",
+        description="Execution status (completed, failed, blocked).",
+    )
+    output_summary: str = Field(default="", description="Concise summary of the tool output.")
 
 
 class StepEvent(BaseModel):
     """Server-Sent Event payload emitted during task streaming."""
 
-    event: str = Field(..., description="Event name (e.g. step_routed, step_executed).")
+    event: str = Field(
+        ...,
+        description="Event name (e.g. session_started, tool_call, task_completed).",
+    )
     data: dict[str, Any] = Field(
         default_factory=dict,
         description="Structured event payload.",
@@ -54,14 +73,17 @@ class StepEvent(BaseModel):
 
 
 class TaskResult(BaseModel):
-    """Final aggregated result returned after StateLoop completion."""
+    """Final aggregated result returned after SessionLoop completion."""
 
     task_id: str = Field(..., description="Unique identifier for the task run.")
+    session_id: str = Field(..., description="Session identifier associated with the task.")
     status: str = Field(..., description="Final task status (completed or failed).")
+    mode: AgentMode = Field(..., description="Requested execution mode.")
+    intent: IntentKind = Field(..., description="Classified execution intent (chat or agent).")
     final_output: str = Field(..., description="Final synthesized output for the user.")
-    steps: list[PlanStep] = Field(
+    tool_calls: list[ToolCallRecord] = Field(
         default_factory=list,
-        description="Ordered list of executed PlanStep records.",
+        description="Ordered list of executed ToolCallRecord items.",
     )
     models_used: list[str] = Field(
         default_factory=list,
@@ -72,3 +94,45 @@ class TaskResult(BaseModel):
         ge=0,
         description="Number of external network calls (always 0 in air-gapped mode).",
     )
+
+
+class SessionInfo(BaseModel):
+    """Metadata summary for a persisted workbench session."""
+
+    id: str = Field(..., description="Unique session identifier.")
+    title: str = Field(..., description="Human-readable session title.")
+    mode: AgentMode = Field(..., description="Default agent mode for the session.")
+    created_at: str = Field(..., description="ISO-8601 UTC creation timestamp.")
+    updated_at: str = Field(..., description="ISO-8601 UTC last-updated timestamp.")
+
+
+class SessionMessageRecord(BaseModel):
+    """Persisted message turn within a workbench session."""
+
+    id: str = Field(..., description="Unique message identifier.")
+    session_id: str = Field(..., description="Parent session identifier.")
+    role: Literal["user", "assistant"] = Field(..., description="Message speaker role.")
+    content: str = Field(..., description="Message text content.")
+    model_id: str | None = Field(default=None, description="Model ID used for assistant messages.")
+    intent: IntentKind | None = Field(default=None, description="Classified intent for the turn.")
+    tool_calls: list[ToolCallRecord] = Field(
+        default_factory=list,
+        description="Tool calls executed while producing this message.",
+    )
+    created_at: str = Field(..., description="ISO-8601 UTC creation timestamp.")
+
+
+class SessionDetail(SessionInfo):
+    """Full session metadata including ordered conversation history."""
+
+    messages: list[SessionMessageRecord] = Field(
+        default_factory=list,
+        description="Ordered list of persisted messages in this session.",
+    )
+
+
+class CreateSessionRequest(BaseModel):
+    """Payload for explicitly creating a new workbench session."""
+
+    title: str = Field(default="New Session", description="Initial session title.")
+    mode: AgentMode = Field(default="auto", description="Initial session mode.")

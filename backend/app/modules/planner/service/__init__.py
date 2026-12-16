@@ -1,9 +1,9 @@
 """Planner service layer."""
 
 from app.modules.planner.service.harness_service import (
-    StateLoop,
+    SessionLoop,
     WorkbenchHarness,
     get_workbench_harness,
 )
 
-__all__ = ["StateLoop", "WorkbenchHarness", "get_workbench_harness"]
+__all__ = ["SessionLoop", "WorkbenchHarness", "get_workbench_harness"]

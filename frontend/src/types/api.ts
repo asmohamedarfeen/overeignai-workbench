@@ -41,12 +41,29 @@ export interface ChatMessage {
   content: string;
 }
 
-/** Input payload for executing a multi-step local agent task. */
+/** Agent execution mode selected by the user or defaulted to auto-detection. */
+export type AgentMode = "auto" | "chat" | "build" | "plan";
+
+/** Classified intent for a task turn. */
+export type IntentKind = "chat" | "agent";
+
+/** Input payload for executing a local agent or chat task. */
 export interface TaskRequest {
   prompt: string;
+  session_id?: string | null;
+  mode?: AgentMode;
   file_path?: string | null;
   max_steps?: number;
   history?: ChatMessage[];
+}
+
+/** Structured record of a single tool invocation during an agent turn. */
+export interface ToolCallRecord {
+  call_id: string;
+  tool_name: string;
+  args: Record<string, unknown>;
+  status: string;
+  output_summary: string;
 }
 
 /** Persisted message within a local Workbench conversation thread. */
@@ -55,7 +72,9 @@ export interface ThreadMessage {
   role: "user" | "assistant";
   content: string;
   createdAt: string;
-  steps?: PlanStep[];
+  intent?: IntentKind;
+  mode?: AgentMode;
+  toolCalls?: ToolCallRecord[];
   modelsUsed?: string[];
   externalCalls?: number;
   attachmentName?: string;
@@ -64,29 +83,19 @@ export interface ThreadMessage {
 /** Multi-turn conversation thread managed in the Workbench store. */
 export interface ConversationThread {
   id: string;
+  sessionId?: string;
   title: string;
   messages: ThreadMessage[];
   updatedAt: string;
 }
 
-/** Structured record of a single executed StateLoop step. */
-export interface PlanStep {
-  step_number: number;
-  action: string;
-  task_type: string;
-  model_id: string;
-  status: string;
-  output_summary: string;
-}
-
 /** Known SSE event names emitted by POST /api/v1/tasks/stream. */
 export type WorkbenchStepEventName =
-  | "task_started"
-  | "step_planned"
-  | "step_routed"
-  | "step_executed"
-  | "step_verified"
-  | "task_completed";
+  | "session_started"
+  | "tool_call"
+  | "tool_result"
+  | "task_completed"
+  | "task_error";
 
 /** Server-Sent Event payload emitted during task streaming. */
 export interface StepEvent {
@@ -94,14 +103,40 @@ export interface StepEvent {
   data: Record<string, unknown>;
 }
 
-/** Final aggregated result returned after StateLoop completion. */
+/** Final aggregated result returned after task completion. */
 export interface TaskResult {
   task_id: string;
+  session_id: string;
   status: string;
+  mode: AgentMode;
+  intent: IntentKind;
   final_output: string;
-  steps: PlanStep[];
+  tool_calls: ToolCallRecord[];
   models_used: string[];
   external_calls: number;
+}
+
+/** Summary metadata for a persisted backend session. */
+export interface SessionInfo {
+  session_id: string;
+  title?: string;
+  mode?: AgentMode;
+  created_at?: string;
+  updated_at?: string;
+  message_count?: number;
+}
+
+/** Detailed backend session payload including conversation history. */
+export interface SessionDetail extends SessionInfo {
+  messages?: Array<{
+    role: "user" | "assistant";
+    content: string;
+    created_at?: string;
+    intent?: IntentKind;
+    mode?: AgentMode;
+    tool_calls?: ToolCallRecord[];
+    models_used?: string[];
+  }>;
 }
 
 /** Request payload for ingesting text into the local RAG index. */

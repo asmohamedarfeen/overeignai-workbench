@@ -1,0 +1,262 @@
+"""Lightweight SQLite persistence for Workbench sessions and conversation messages."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal, cast
+from uuid import uuid4
+
+from app.core.config import get_settings
+from app.modules.planner.schemas.planner_schema import (
+    AgentMode,
+    IntentKind,
+    SessionDetail,
+    SessionInfo,
+    SessionMessageRecord,
+    ToolCallRecord,
+)
+
+_DEFAULT_TITLE = "New Session"
+
+
+def _utc_now_iso() -> str:
+    """Return the current UTC timestamp in ISO-8601 format."""
+    return datetime.now(UTC).isoformat()
+
+
+def _derive_title_from_prompt(prompt: str, max_len: int = 60) -> str:
+    """Build a concise single-line session title from an initial user prompt."""
+    cleaned = " ".join(prompt.split())
+    if not cleaned:
+        return _DEFAULT_TITLE
+    if len(cleaned) <= max_len:
+        return cleaned
+    return f"{cleaned[: max_len - 3].rstrip()}..."
+
+
+class SessionRepository:
+    """SQLite-backed repository for Workbench sessions and message history."""
+
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        """Initialize the repository and ensure the SQLite schema exists."""
+        resolved = Path(db_path) if db_path is not None else get_settings().session_db_path
+        self._db_path = resolved
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        """Open a SQLite connection with row factory enabled."""
+        conn = sqlite3.connect(self._db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        """Create sessions and messages tables if they do not exist."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    model_id TEXT,
+                    intent TEXT,
+                    tool_calls_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_messages_session_id
+                ON messages (session_id, created_at)
+                """
+            )
+
+    def create_session(
+        self,
+        title: str = _DEFAULT_TITLE,
+        mode: AgentMode = "auto",
+        session_id: str | None = None,
+    ) -> SessionInfo:
+        """Create and persist a new session record."""
+        sid = session_id or uuid4().hex
+        now = _utc_now_iso()
+        clean_title = title.strip() or _DEFAULT_TITLE
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions (id, title, mode, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (sid, clean_title, mode, now, now),
+            )
+        return SessionInfo(
+            id=sid,
+            title=clean_title,
+            mode=mode,
+            created_at=now,
+            updated_at=now,
+        )
+
+    def get_session(self, session_id: str) -> SessionDetail | None:
+        """Return a session and its ordered messages, or ``None`` if not found."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, title, mode, created_at, updated_at FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            msg_rows = conn.execute(
+                """
+                SELECT id, session_id, role, content, model_id, intent, tool_calls_json, created_at
+                FROM messages
+                WHERE session_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (session_id,),
+            ).fetchall()
+
+        messages: list[SessionMessageRecord] = []
+        for msg in msg_rows:
+            raw_tools = json.loads(msg["tool_calls_json"] or "[]")
+            parsed_tools = [ToolCallRecord.model_validate(item) for item in raw_tools]
+            messages.append(
+                SessionMessageRecord(
+                    id=msg["id"],
+                    session_id=msg["session_id"],
+                    role=cast(Literal["user", "assistant"], msg["role"]),
+                    content=msg["content"],
+                    model_id=msg["model_id"],
+                    intent=cast(IntentKind | None, msg["intent"]),
+                    tool_calls=parsed_tools,
+                    created_at=msg["created_at"],
+                )
+            )
+
+        return SessionDetail(
+            id=row["id"],
+            title=row["title"],
+            mode=cast(AgentMode, row["mode"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            messages=messages,
+        )
+
+    def list_sessions(self, limit: int = 50) -> list[SessionInfo]:
+        """Return recent sessions ordered by most recently updated."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, mode, created_at, updated_at
+                FROM sessions
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+        return [
+            SessionInfo(
+                id=row["id"],
+                title=row["title"],
+                mode=cast(AgentMode, row["mode"]),
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+            for row in rows
+        ]
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete a session and all of its messages; return True if deleted."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            cursor = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            return cursor.rowcount > 0
+
+    def append_message(
+        self,
+        session_id: str,
+        role: Literal["user", "assistant"],
+        content: str,
+        model_id: str | None = None,
+        intent: IntentKind | None = None,
+        tool_calls: list[ToolCallRecord] | None = None,
+    ) -> SessionMessageRecord:
+        """Append a message to an existing session and bump ``updated_at``."""
+        msg_id = uuid4().hex
+        now = _utc_now_iso()
+        serialized_tools = json.dumps([tc.model_dump() for tc in (tool_calls or [])])
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    id, session_id, role, content, model_id, intent, tool_calls_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (msg_id, session_id, role, content, model_id, intent, serialized_tools, now),
+            )
+            conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+
+        return SessionMessageRecord(
+            id=msg_id,
+            session_id=session_id,
+            role=role,
+            content=content,
+            model_id=model_id,
+            intent=intent,
+            tool_calls=list(tool_calls or []),
+            created_at=now,
+        )
+
+    def update_session_title_if_default(self, session_id: str, prompt: str) -> None:
+        """Replace the default session title with a summary of the first prompt."""
+        new_title = _derive_title_from_prompt(prompt)
+        if new_title == _DEFAULT_TITLE:
+            return
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET title = ?, updated_at = ?
+                WHERE id = ? AND (title = ? OR title = '')
+                """,
+                (new_title, now, session_id, _DEFAULT_TITLE),
+            )
+
+
+@lru_cache(maxsize=1)
+def _default_session_repository() -> SessionRepository:
+    """Return the cached default :class:`SessionRepository` singleton."""
+    return SessionRepository()
+
+
+def get_session_repository(db_path: Path | str | None = None) -> SessionRepository:
+    """Return the singleton :class:`SessionRepository`, or an isolated instance for tests."""
+    if db_path is not None:
+        return SessionRepository(db_path=db_path)
+    return _default_session_repository()

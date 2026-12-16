@@ -9,14 +9,16 @@ import {
 import { getSovereignty } from "../services/auditService";
 import { getHealth, listModels } from "../services/workbenchService";
 import type {
+  AgentMode,
   ConversationThread,
   HealthResponse,
+  IntentKind,
   ModelInfo,
-  PlanStep,
   SovereigntyStatus,
   StepEvent,
   TaskResult,
   ThreadMessage,
+  ToolCallRecord,
 } from "../types/api";
 
 const DEFAULT_THREAD_TITLE = "New Session";
@@ -50,9 +52,13 @@ export interface WorkbenchState {
   health: HealthResponse | null;
   sovereignty: SovereigntyStatus | null;
   activeTaskId: string | null;
+  sessionId: string | null;
+  activeModelId: string | null;
+  activeIntent: IntentKind | null;
+  activeMode: AgentMode | null;
   isStreaming: boolean;
   events: StepEvent[];
-  steps: PlanStep[];
+  toolCalls: ToolCallRecord[];
   result: TaskResult | null;
   error: string | null;
   threads: ConversationThread[];
@@ -66,9 +72,13 @@ const initialState: WorkbenchState = {
   health: null,
   sovereignty: null,
   activeTaskId: null,
+  sessionId: null,
+  activeModelId: null,
+  activeIntent: null,
+  activeMode: null,
   isStreaming: false,
   events: [],
-  steps: [],
+  toolCalls: [],
   result: null,
   error: null,
   threads: [defaultThread],
@@ -88,25 +98,36 @@ type WorkbenchAction =
   | { type: "RESET_TASK" }
   | { type: "CREATE_THREAD"; payload: ConversationThread }
   | { type: "SELECT_THREAD"; payload: string }
+  | { type: "SET_THREAD_SESSION_ID"; payload: { threadId: string; sessionId: string } }
   | { type: "APPEND_MESSAGE"; payload: { threadId: string; message: ThreadMessage } }
   | {
       type: "UPDATE_LAST_ASSISTANT_MESSAGE";
       payload: { threadId: string; patch: ThreadMessagePatch };
     };
 
-function isPlanStep(value: unknown): value is PlanStep {
-  if (value === null || typeof value !== "object") {
-    return false;
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
   }
-  const candidate = value as Record<string, unknown>;
-  return (
-    typeof candidate.step_number === "number" &&
-    typeof candidate.action === "string" &&
-    typeof candidate.task_type === "string" &&
-    typeof candidate.model_id === "string" &&
-    typeof candidate.status === "string" &&
-    typeof candidate.output_summary === "string"
-  );
+  return {};
+}
+
+function asAgentMode(value: unknown): AgentMode | null {
+  if (value === "auto" || value === "chat" || value === "build" || value === "plan") {
+    return value;
+  }
+  return null;
+}
+
+function asIntentKind(value: unknown): IntentKind | null {
+  if (value === "chat" || value === "agent") {
+    return value;
+  }
+  return null;
 }
 
 function isTaskResult(value: unknown): value is TaskResult {
@@ -118,8 +139,21 @@ function isTaskResult(value: unknown): value is TaskResult {
     typeof candidate.task_id === "string" &&
     typeof candidate.status === "string" &&
     typeof candidate.final_output === "string" &&
-    Array.isArray(candidate.steps)
+    Array.isArray(candidate.tool_calls)
   );
+}
+
+function upsertToolCall(
+  toolCalls: ToolCallRecord[],
+  incoming: ToolCallRecord,
+): ToolCallRecord[] {
+  const index = toolCalls.findIndex((item) => item.call_id === incoming.call_id);
+  if (index === -1) {
+    return [...toolCalls, incoming];
+  }
+  const next = [...toolCalls];
+  next[index] = { ...next[index], ...incoming };
+  return next;
 }
 
 function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): WorkbenchState {
@@ -134,9 +168,12 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
       return {
         ...state,
         activeTaskId: null,
+        activeModelId: null,
+        activeIntent: null,
+        activeMode: null,
         isStreaming: true,
         events: [],
-        steps: [],
+        toolCalls: [],
         result: null,
         error: null,
       };
@@ -144,25 +181,75 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
       const event = action.payload;
       const nextEvents = [...state.events, event];
       let nextTaskId = state.activeTaskId;
-      let nextSteps = state.steps;
+      let nextSessionId = state.sessionId;
+      let nextModelId = state.activeModelId;
+      let nextIntent = state.activeIntent;
+      let nextMode = state.activeMode;
+      let nextToolCalls = state.toolCalls;
       let nextResult = state.result;
+      let nextError = state.error;
+      let nextStreaming = state.isStreaming;
 
-      if (event.event === "task_started" && typeof event.data.task_id === "string") {
-        nextTaskId = event.data.task_id;
-      } else if (event.event === "step_executed" && isPlanStep(event.data.step)) {
-        nextSteps = [...state.steps, event.data.step];
+      if (event.event === "session_started") {
+        nextSessionId = asString(event.data.session_id) ?? nextSessionId;
+        nextTaskId = asString(event.data.task_id) ?? nextTaskId;
+        nextMode = asAgentMode(event.data.mode) ?? nextMode;
+        nextIntent = asIntentKind(event.data.intent) ?? nextIntent;
+        nextModelId = asString(event.data.model_id) ?? nextModelId;
+      } else if (event.event === "tool_call") {
+        const callId = asString(event.data.call_id);
+        const toolName = asString(event.data.tool_name);
+        if (callId && toolName) {
+          nextToolCalls = upsertToolCall(nextToolCalls, {
+            call_id: callId,
+            tool_name: toolName,
+            args: asRecord(event.data.args),
+            status: "running",
+            output_summary: "",
+          });
+        }
+      } else if (event.event === "tool_result") {
+        const callId = asString(event.data.call_id);
+        const toolName = asString(event.data.tool_name) ?? "tool";
+        const status = asString(event.data.status) ?? "completed";
+        const outputSummary = asString(event.data.output_summary) ?? "";
+        if (callId) {
+          const existing = nextToolCalls.find((t) => t.call_id === callId);
+          nextToolCalls = upsertToolCall(nextToolCalls, {
+            call_id: callId,
+            tool_name: existing?.tool_name ?? toolName,
+            args: existing?.args ?? {},
+            status,
+            output_summary: outputSummary,
+          });
+        }
       } else if (event.event === "task_completed" && isTaskResult(event.data)) {
         nextResult = event.data;
         nextTaskId = event.data.task_id;
-        nextSteps = event.data.steps;
+        nextSessionId = event.data.session_id || nextSessionId;
+        nextToolCalls = event.data.tool_calls;
+        nextMode = event.data.mode ?? nextMode;
+        nextIntent = event.data.intent ?? nextIntent;
+        if (event.data.models_used.length > 0) {
+          nextModelId = event.data.models_used[0];
+        }
+      } else if (event.event === "task_error") {
+        nextError = asString(event.data.error) ?? "Task execution failed.";
+        nextStreaming = false;
       }
 
       return {
         ...state,
         activeTaskId: nextTaskId,
+        sessionId: nextSessionId,
+        activeModelId: nextModelId,
+        activeIntent: nextIntent,
+        activeMode: nextMode,
+        isStreaming: nextStreaming,
         events: nextEvents,
-        steps: nextSteps,
+        toolCalls: nextToolCalls,
         result: nextResult,
+        error: nextError,
       };
     }
     case "STREAM_COMPLETE":
@@ -181,9 +268,12 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
       return {
         ...state,
         activeTaskId: null,
+        activeModelId: null,
+        activeIntent: null,
+        activeMode: null,
         isStreaming: false,
         events: [],
-        steps: [],
+        toolCalls: [],
         result: null,
         error: null,
       };
@@ -201,6 +291,16 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
       return {
         ...state,
         activeThreadId: action.payload,
+      };
+    }
+    case "SET_THREAD_SESSION_ID": {
+      const { threadId, sessionId } = action.payload;
+      return {
+        ...state,
+        sessionId,
+        threads: state.threads.map((thread) =>
+          thread.id === threadId ? { ...thread, sessionId } : thread,
+        ),
       };
     }
     case "APPEND_MESSAGE": {
@@ -268,6 +368,7 @@ export interface WorkbenchContextValue {
   resetTask: () => void;
   createThread: () => string;
   selectThread: (id: string) => void;
+  setThreadSessionId: (threadId: string, sessionId: string) => void;
   appendMessage: (threadId: string, message: ThreadMessage) => void;
   updateLastAssistantMessage: (
     threadId: string,
@@ -340,6 +441,10 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     dispatch({ type: "SELECT_THREAD", payload: id });
   }, []);
 
+  const setThreadSessionId = useCallback((threadId: string, sessionId: string) => {
+    dispatch({ type: "SET_THREAD_SESSION_ID", payload: { threadId, sessionId } });
+  }, []);
+
   const appendMessage = useCallback((threadId: string, message: ThreadMessage) => {
     dispatch({ type: "APPEND_MESSAGE", payload: { threadId, message } });
   }, []);
@@ -367,6 +472,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     resetTask,
     createThread,
     selectThread,
+    setThreadSessionId,
     appendMessage,
     updateLastAssistantMessage,
   };
