@@ -746,7 +746,7 @@ class WorkbenchHarness:
         )
         run_kwargs: dict[str, Any] = {}
         if _UsageLimits is not None and tools:
-            run_kwargs["usage_limits"] = _UsageLimits(request_limit=max(max_steps * 2, 8))
+            run_kwargs["usage_limits"] = _UsageLimits(request_limit=max(max_steps * 6, 40))
         result = await agent.run(prompt, **run_kwargs)
         output = getattr(result, "output", None)
         if output is None:
