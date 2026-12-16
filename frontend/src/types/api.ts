@@ -54,6 +54,7 @@ export interface TaskRequest {
   mode?: AgentMode;
   file_path?: string | null;
   max_steps?: number;
+  thinking?: boolean;
   history?: ChatMessage[];
 }
 

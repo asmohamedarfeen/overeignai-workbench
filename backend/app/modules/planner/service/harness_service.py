@@ -50,12 +50,21 @@ except ImportError:  # pragma: no cover - optional in minimal test environments
     Agent = None  # type: ignore[assignment,misc]
 
 try:
-    from pydantic_ai.models.openai import OpenAIChatModel as _OpenAIModel
+    from pydantic_ai.models.openai import (
+        OpenAIChatModel as _OpenAIModel,
+        OpenAIChatModelSettings as _OpenAIChatModelSettings,
+    )
 except ImportError:
+    _OpenAIChatModelSettings = None  # type: ignore[assignment,misc]
     try:
         from pydantic_ai.models.openai import OpenAIModel as _OpenAIModel  # type: ignore[no-redef]
     except ImportError:  # pragma: no cover
         _OpenAIModel = None  # type: ignore[assignment,misc]
+
+try:
+    from pydantic_ai.providers.ollama import OllamaProvider as _OllamaProvider
+except ImportError:  # pragma: no cover
+    _OllamaProvider = None  # type: ignore[assignment,misc]
 
 try:
     from pydantic_ai.providers.openai import OpenAIProvider as _OpenAIProvider
@@ -181,14 +190,24 @@ _ALL_TOOLS: list[Callable[..., Any]] = [
 ]
 
 
-def _build_openai_model(model_id: str, base_url: str) -> Any:
+def _build_openai_model(model_id: str, base_url: str, thinking: bool = False) -> Any:
     """Construct a PydanticAI OpenAI-compatible model targeting local Ollama."""
     if _OpenAIModel is None:
         raise RuntimeError("pydantic-ai OpenAI model integration is not installed")
 
+    model_settings: Any = None
+    # Qwen3/Qwen3.5 enable thinking by default in Ollama, burning 800+ hidden tokens per turn.
+    # Disable reasoning when thinking=False for fast chat/tool steps; allow it when thinking=True.
+    if not thinking and model_id.startswith("qwen3") and _OpenAIChatModelSettings is not None:
+        model_settings = _OpenAIChatModelSettings(openai_reasoning_effort="none")
+
+    if _OllamaProvider is not None:
+        provider = _OllamaProvider(base_url=base_url, api_key="ollama")
+        return _OpenAIModel(model_id, provider=provider, settings=model_settings)
+
     if _OpenAIProvider is not None:
         provider = _OpenAIProvider(base_url=base_url, api_key="ollama")
-        return _OpenAIModel(model_id, provider=provider)
+        return _OpenAIModel(model_id, provider=provider, settings=model_settings)
 
     return _OpenAIModel(model_id, base_url=base_url, api_key="ollama")  # type: ignore[call-arg]
 
@@ -391,9 +410,10 @@ class SessionLoop:
         decision = router.select_model(
             RouteRequest(prompt=prompt, task_hint=hint, has_image=has_file)
         )
-        # Non-chat specialized models (paddleocr, nomic-embed-text) cannot serve LLM chat turns;
-        # use the lightweight resident LLM while keeping OCR/embedding tools available.
-        if decision.model_id in ("paddleocr", "nomic-embed-text"):
+        # Non-chat specialized models (paddleocr, nomic-embed-text) cannot serve LLM chat turns,
+        # and qwen2.5-coder:7b emits raw JSON text when multi-tool schemas are attached in Ollama;
+        # use the resident Qwen3.5 model which supports native tool calling and stays in VRAM.
+        if decision.model_id in ("paddleocr", "nomic-embed-text", "qwen2.5-coder:7b"):
             return router.select_model(RouteRequest(prompt=prompt, task_hint="routing"))
         return decision
 
@@ -453,6 +473,7 @@ class SessionLoop:
                     prompt=prompt_text,
                     tools=[],
                     system_prompt=_CHAT_SYSTEM_PROMPT,
+                    thinking=req.thinking,
                 )
             except ValueError:
                 raise
@@ -479,6 +500,7 @@ class SessionLoop:
                         prompt=prompt_text,
                         tools=wrapped_tools,
                         system_prompt=system_prompt,
+                        thinking=req.thinking,
                     )
                 finally:
                     await event_queue.put(None)
@@ -553,9 +575,10 @@ class WorkbenchHarness:
         model_id: str,
         tools: list[Any] | None = None,
         system_prompt: str | None = None,
+        thinking: bool = False,
     ) -> Any:
         """Build or return a PydanticAI Agent bound to local Ollama."""
-        use_cache = tools is None and system_prompt is None
+        use_cache = tools is None and system_prompt is None and not thinking
         if use_cache and model_id in self._agents:
             return self._agents[model_id]
 
@@ -565,7 +588,11 @@ class WorkbenchHarness:
         settings = get_settings()
         get_egress_monitor().assert_local_url(settings.ollama_base_url)
 
-        model = _build_openai_model(model_id=model_id, base_url=settings.ollama_base_url)
+        model = _build_openai_model(
+            model_id=model_id,
+            base_url=settings.ollama_base_url,
+            thinking=thinking,
+        )
         effective_prompt = system_prompt if system_prompt is not None else _AGENT_SYSTEM_PROMPT
         agent: Any = Agent(model=model, system_prompt=effective_prompt)
 
@@ -584,6 +611,7 @@ class WorkbenchHarness:
         prompt: str,
         tools: list[Any] | None = None,
         system_prompt: str | None = None,
+        thinking: bool = False,
     ) -> str:
         """Execute a prompt against the local PydanticAI agent."""
         settings = get_settings()
@@ -591,7 +619,12 @@ class WorkbenchHarness:
         egress_monitor.assert_local_url(settings.ollama_base_url)
         egress_monitor.record_local_call(settings.ollama_base_url)
 
-        agent = self.build_agent(model_id, tools=tools, system_prompt=system_prompt)
+        agent = self.build_agent(
+            model_id,
+            tools=tools,
+            system_prompt=system_prompt,
+            thinking=thinking,
+        )
         result = await agent.run(prompt)
         output = getattr(result, "output", None)
         if output is None:

@@ -10,6 +10,7 @@ import {
   ArrowUp,
   ArrowUpRight,
   Bot,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -249,6 +250,7 @@ export function WorkbenchPage() {
 
   const [prompt, setPrompt] = useState("");
   const [agentMode, setAgentMode] = useState<AgentMode>("auto");
+  const [thinkingEnabled, setThinkingEnabled] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [visionMode, setVisionMode] = useState<"ocr" | "vision">("ocr");
   const [analyzingFile, setAnalyzingFile] = useState(false);
@@ -415,6 +417,7 @@ export function WorkbenchPage() {
       session_id: activeThread.sessionId ?? null,
       mode: agentMode,
       max_steps: 4,
+      thinking: thinkingEnabled,
       history,
     });
   };
@@ -539,7 +542,7 @@ export function WorkbenchPage() {
                     )
                   )}
 
-                  {blocks.length > 0 && (
+                  {blocks.length > 0 ? (
                     <div className="space-y-2 pl-8 text-sm leading-relaxed text-slate-200">
                       {blocks.map((block, blockIdx) =>
                         block.type === "code" ? (
@@ -558,6 +561,13 @@ export function WorkbenchPage() {
                         ),
                       )}
                     </div>
+                  ) : (
+                    !isLastAssistant &&
+                    (msg.toolCalls?.length ?? 0) === 0 && (
+                      <p className="pl-8 text-xs italic text-slate-500">
+                        Stopped before response completed.
+                      </p>
+                    )
                   )}
                 </div>
               );
@@ -658,6 +668,20 @@ export function WorkbenchPage() {
                     </button>
                   ))}
                 </div>
+
+                <button
+                  type="button"
+                  aria-pressed={thinkingEnabled}
+                  onClick={() => setThinkingEnabled((prev) => !prev)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                    thinkingEnabled
+                      ? "border-cyan-500/40 bg-cyan-500/15 text-cyan-300"
+                      : "border-slate-800 bg-slate-950/80 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                  }`}
+                >
+                  <Brain className="h-3.5 w-3.5" />
+                  <span>Thinking: {thinkingEnabled ? "On" : "Off"}</span>
+                </button>
 
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:text-slate-100">
                   <Paperclip className="h-3.5 w-3.5 text-cyan-400" />

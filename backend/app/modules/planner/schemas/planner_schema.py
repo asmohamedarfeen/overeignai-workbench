@@ -37,6 +37,10 @@ class TaskRequest(BaseModel):
         le=20,
         description="Maximum number of agent steps allowed.",
     )
+    thinking: bool = Field(
+        default=False,
+        description="Enable extended model thinking/reasoning when supported.",
+    )
     history: list[ChatMessage] = Field(
         default_factory=list,
         description="Optional prior conversation turns for multi-turn context.",

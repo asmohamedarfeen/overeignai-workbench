@@ -167,6 +167,24 @@ def test_sessions_crud_endpoints(client: TestClient, tmp_path: Path) -> None:
         assert deleted.json()["deleted"] is True
 
 
+def test_thinking_toggle_controls_qwen3_reasoning_settings() -> None:
+    """Disables reasoning_effort when thinking=False and leaves default when thinking=True."""
+    from app.modules.planner.service.harness_service import _build_openai_model
+
+    req_off = TaskRequest(prompt="Quick answer")
+    req_on = TaskRequest(prompt="Deep reasoning", thinking=True)
+    assert req_off.thinking is False
+    assert req_on.thinking is True
+
+    model_off = _build_openai_model("qwen3.5:4b", "http://127.0.0.1:11434/v1", thinking=False)
+    model_on = _build_openai_model("qwen3.5:4b", "http://127.0.0.1:11434/v1", thinking=True)
+
+    settings_off = getattr(model_off, "settings", None) or {}
+    settings_on = getattr(model_on, "settings", None)
+    assert settings_off.get("openai_reasoning_effort") == "none"
+    assert settings_on is None
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_workbench_harness_live_ollama_qwen3() -> None:
