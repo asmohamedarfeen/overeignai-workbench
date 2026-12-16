@@ -18,7 +18,7 @@ TaskType = Literal[
 class ModelInfo(BaseModel):
     """Metadata describing a locally registered AI model."""
 
-    id: str = Field(..., description="Unique model identifier (e.g. qwen3:4b).")
+    id: str = Field(..., description="Unique model identifier (e.g. qwen3.5:4b).")
     role: str = Field(..., description="Primary operational role of the model.")
     capabilities: list[str] = Field(
         default_factory=list,

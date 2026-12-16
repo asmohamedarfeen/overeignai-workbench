@@ -10,18 +10,19 @@ runtime:
   memory_budget_gb: 16.0
 
 models:
-  - id: "qwen3:4b"
+  - id: "qwen3.5:4b"
     role: "router_planner"
-    description: "Lightweight resident model for intent classification, planning, and fast routing"
+    description: "Lightweight resident multimodal model for intent classification, planning, and fast routing"
     provider: "ollama"
     quantization: "Q4_K_M"
-    ram_gb: 2.6
+    ram_gb: 3.3
     resident: true
     capabilities:
       - routing
       - planning
       - general
       - tool_calling
+      - vision
 
   - id: "nomic-embed-text"
     role: "embeddings"
@@ -44,40 +45,31 @@ models:
       - ocr
       - document_layout
 
-  - id: "qwen3:8b"
+  - id: "qwen3.5:9b"
     role: "general_reasoning"
-    description: "On-demand mid-size model for deeper reasoning and synthesis"
+    description: "On-demand multimodal model for deeper reasoning, vision/OCR, diagram analysis, and synthesis"
     provider: "ollama"
     quantization: "Q4_K_M"
-    ram_gb: 5.2
+    ram_gb: 6.6
     resident: false
     capabilities:
       - reasoning
       - summarization
       - general
       - tool_calling
+      - vision
+      - diagram_analysis
+      - image_ocr
+      - inspection_photo
 
-  - id: "qwen2.5-coder:14b"
+  - id: "qwen2.5-coder:7b"
     role: "coding_specialist"
-    description: "On-demand coding specialist for code generation, refactoring, and debugging"
+    description: "On-demand coding specialist for code generation, refactoring, and debugging (fits 8 GB VRAM)"
     provider: "ollama"
     quantization: "Q4_K_M"
-    ram_gb: 9.0
+    ram_gb: 4.7
     resident: false
     capabilities:
       - coding
       - debugging
       - refactoring
-
-  - id: "qwen2.5vl:7b"
-    role: "vision_specialist"
-    description: "On-demand vision-language specialist for diagram analysis, image OCR, and inspection photos"
-    provider: "ollama"
-    quantization: "Q4_K_M"
-    ram_gb: 6.0
-    resident: false
-    capabilities:
-      - vision
-      - diagram_analysis
-      - image_ocr
-      - inspection_photo

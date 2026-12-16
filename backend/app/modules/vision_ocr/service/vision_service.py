@@ -27,11 +27,11 @@ _EXTENSION_MIME_MAP: dict[str, str] = {
 
 
 class VisionService:
-    """Async vision-language client for local Ollama (`qwen2.5vl:7b`)."""
+    """Async vision-language client for local Ollama (`qwen3.5:9b`)."""
 
     def __init__(
         self,
-        default_model: str = "qwen2.5vl:7b",
+        default_model: str = "qwen3.5:9b",
         timeout_seconds: float = 120.0,
     ) -> None:
         self._default_model = default_model

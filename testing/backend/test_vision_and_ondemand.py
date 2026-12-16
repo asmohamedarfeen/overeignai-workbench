@@ -1,4 +1,4 @@
-"""Tests for local VisionService (Qwen2.5-VL) and on-demand ModelRouterService selection."""
+"""Tests for local VisionService (Qwen3.5) and on-demand ModelRouterService selection."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ async def test_vision_service_unit_mocked() -> None:
     mock_response = MagicMock()
     mock_response.raise_for_status.return_value = None
     mock_response.json.return_value = {
-        "model": "qwen2.5vl:7b",
+        "model": "qwen3.5:9b",
         "choices": [
             {
                 "message": {
@@ -65,7 +65,7 @@ async def test_vision_service_unit_mocked() -> None:
             filename="valve.png",
         )
 
-    assert result.model == "qwen2.5vl:7b"
+    assert result.model == "qwen3.5:9b"
     assert "PV-104B" in result.analysis
     assert result.image_filename == "valve.png"
     assert monitor.get_stats()["external_calls"] == before_external == 0
@@ -78,7 +78,7 @@ def test_vision_analyze_endpoint(client: TestClient) -> None:
     mock_response = MagicMock()
     mock_response.raise_for_status.return_value = None
     mock_response.json.return_value = {
-        "model": "qwen2.5vl:7b",
+        "model": "qwen3.5:9b",
         "choices": [{"message": {"content": "Label reads SOP-42 LOCKOUT."}}],
     }
 
@@ -97,7 +97,7 @@ def test_vision_analyze_endpoint(client: TestClient) -> None:
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["model"] == "qwen2.5vl:7b"
+    assert payload["model"] == "qwen3.5:9b"
     assert "SOP-42" in payload["analysis"]
     assert payload["image_filename"] == "sop.png"
 
@@ -105,9 +105,9 @@ def test_vision_analyze_endpoint(client: TestClient) -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_vision_service_live_ollama() -> None:
-    """Integration test hitting live local Ollama qwen2.5vl:7b on a synthetic PNG."""
+    """Integration test hitting live local Ollama qwen3.5:9b on a synthetic PNG."""
     png_bytes = _make_synthetic_png("VALVE PV-104B")
-    service = VisionService(default_model="qwen2.5vl:7b", timeout_seconds=120.0)
+    service = VisionService(default_model="qwen3.5:9b", timeout_seconds=120.0)
     result = await service.analyze_image(
         image_bytes=png_bytes,
         prompt="What text is written in this image?",
@@ -119,23 +119,23 @@ async def test_vision_service_live_ollama() -> None:
 
 
 def test_router_selects_all_ondemand_models() -> None:
-    """ModelRouterService selects qwen3:8b, qwen2.5-coder:14b, and qwen2.5vl:7b."""
+    """ModelRouterService selects qwen3.5:9b and qwen2.5-coder:7b."""
     service = ModelRouterService()
 
     planning_decision = service.select_model(
         RouteRequest(prompt="Create a step-by-step architecture plan for air-gapped deployment.")
     )
-    assert planning_decision.model_id == "qwen3:8b"
+    assert planning_decision.model_id == "qwen3.5:9b"
     assert planning_decision.task_type == "planning"
 
     coding_decision = service.select_model(
         RouteRequest(prompt="Write a Python FastAPI service and pytest suite.")
     )
-    assert coding_decision.model_id == "qwen2.5-coder:14b"
+    assert coding_decision.model_id == "qwen2.5-coder:7b"
     assert coding_decision.task_type == "coding"
 
     vision_decision = service.select_model(
         RouteRequest(prompt="Inspect this piping diagram for valve labels.", has_image=True)
     )
-    assert vision_decision.model_id == "qwen2.5vl:7b"
+    assert vision_decision.model_id == "qwen3.5:9b"
     assert vision_decision.task_type == "vision"

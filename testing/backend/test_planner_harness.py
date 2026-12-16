@@ -55,7 +55,7 @@ def test_classifier_routes_tool_and_build_tasks_to_agent() -> None:
 
 @pytest.mark.asyncio
 async def test_workbench_harness_chat_fast_path(tmp_path: Path) -> None:
-    """Simple greeting skips planning/tools and uses qwen3:4b directly."""
+    """Simple greeting skips planning/tools and uses qwen3.5:4b directly."""
     repo = SessionRepository(db_path=tmp_path / "workbench.db")
     harness = WorkbenchHarness(session_repo=repo)
     fake_agent = MagicMock()
@@ -69,7 +69,7 @@ async def test_workbench_harness_chat_fast_path(tmp_path: Path) -> None:
     assert result.status == "completed"
     assert result.intent == "chat"
     assert result.tool_calls == []
-    assert result.models_used == ["qwen3:4b"]
+    assert result.models_used == ["qwen3.5:4b"]
     assert result.final_output == "Hello! How can I help you today?"
     assert result.external_calls == 0
 
@@ -170,7 +170,7 @@ def test_sessions_crud_endpoints(client: TestClient, tmp_path: Path) -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_workbench_harness_live_ollama_qwen3() -> None:
-    """Integration test running WorkbenchHarness SessionLoop against live Ollama qwen3:4b."""
+    """Integration test running WorkbenchHarness SessionLoop against live Ollama qwen3.5:4b."""
     harness = WorkbenchHarness()
     result = await harness.run_task(
         TaskRequest(
@@ -182,5 +182,5 @@ async def test_workbench_harness_live_ollama_qwen3() -> None:
 
     assert result.status == "completed"
     assert result.final_output.strip()
-    assert "qwen3:4b" in result.models_used
+    assert "qwen3.5:4b" in result.models_used
     assert result.external_calls == 0

@@ -14,19 +14,19 @@ def test_router_selects_expected_models_with_rationale() -> None:
     routing_decision = service.select_model(
         RouteRequest(prompt="Classify this incoming request and route it.")
     )
-    assert routing_decision.model_id == "qwen3:4b"
+    assert routing_decision.model_id == "qwen3.5:4b"
     assert routing_decision.rationale.strip()
 
     summary_decision = service.select_model(
         RouteRequest(prompt="Summarize the Q4 financial report into key takeaways.")
     )
-    assert summary_decision.model_id == "qwen3:4b"
+    assert summary_decision.model_id == "qwen3.5:4b"
     assert summary_decision.rationale.strip()
 
     coding_decision = service.select_model(
         RouteRequest(prompt="Write a Python FastAPI endpoint and unit test.")
     )
-    assert coding_decision.model_id == "qwen2.5-coder:14b"
+    assert coding_decision.model_id == "qwen2.5-coder:7b"
     assert coding_decision.rationale.strip()
 
     ocr_decision = service.select_model(
@@ -51,7 +51,7 @@ def test_router_select_endpoint(client: TestClient) -> None:
     assert response.status_code == 200
 
     payload = response.json()
-    assert payload["model_id"] == "qwen2.5-coder:14b"
+    assert payload["model_id"] == "qwen2.5-coder:7b"
     assert payload["task_type"] == "coding"
     assert payload["rationale"].strip()
     assert payload["estimated_ram_gb"] > 0
@@ -65,4 +65,4 @@ def test_router_models_endpoint(client: TestClient) -> None:
 
     models = response.json()
     model_ids = {item["id"] for item in models}
-    assert {"qwen3:4b", "qwen2.5-coder:14b", "paddleocr", "nomic-embed-text"} <= model_ids
+    assert {"qwen3.5:4b", "qwen2.5-coder:7b", "paddleocr", "nomic-embed-text"} <= model_ids

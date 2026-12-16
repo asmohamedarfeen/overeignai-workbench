@@ -22,12 +22,12 @@ _DEFAULT_NUM_CTX = 8192
 
 # Ordered model ID preferences per classified TaskType.
 _TASK_MODEL_PREFERENCES: dict[TaskType, tuple[str, ...]] = {
-    "routing": ("qwen3:4b",),
-    "summarization": ("qwen3:4b", "qwen3:8b"),
-    "planning": ("qwen3:8b", "qwen3:4b"),
-    "coding": ("qwen2.5-coder:14b", "qwen2.5-coder:7b"),
+    "routing": ("qwen3.5:4b",),
+    "summarization": ("qwen3.5:4b", "qwen3.5:9b"),
+    "planning": ("qwen3.5:9b", "qwen3.5:4b"),
+    "coding": ("qwen2.5-coder:7b",),
     "ocr": ("paddleocr",),
-    "vision": ("qwen2.5vl:7b", "paddleocr", "qwen3:8b"),
+    "vision": ("qwen3.5:9b", "qwen3.5:4b", "paddleocr"),
     "embeddings": ("nomic-embed-text",),
 }
 
