@@ -182,9 +182,9 @@ def test_thinking_toggle_controls_qwen3_reasoning_settings() -> None:
     settings_off = getattr(model_off, "settings", None) or {}
     settings_on = getattr(model_on, "settings", None) or {}
     assert settings_off.get("openai_reasoning_effort") == "none"
-    assert settings_off.get("max_tokens") == 8192
+    assert settings_off.get("max_tokens") == 16384
     assert "openai_reasoning_effort" not in settings_on
-    assert settings_on.get("max_tokens") == 8192
+    assert settings_on.get("max_tokens") == 16384
 
 
 @pytest.mark.asyncio

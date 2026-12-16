@@ -229,7 +229,7 @@ def _build_openai_model(model_id: str, base_url: str, thinking: bool = False) ->
     # Disable reasoning when thinking=False for fast chat/tool steps; set generous max_tokens
     # so multi-step agent responses aren't cut off by a small provider default.
     if _OpenAIChatModelSettings is not None:
-        settings_kwargs: dict[str, Any] = {"max_tokens": 8192}
+        settings_kwargs: dict[str, Any] = {"max_tokens": 16384}
         if not thinking and model_id.startswith("qwen3"):
             settings_kwargs["openai_reasoning_effort"] = "none"
         model_settings = _OpenAIChatModelSettings(**settings_kwargs)
