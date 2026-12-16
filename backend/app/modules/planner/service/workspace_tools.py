@@ -115,7 +115,7 @@ async def list_directory_tool(
 async def read_file_tool(
     file_path: str,
     start_line: int = 1,
-    end_line: int = 120,
+    end_line: int = 80,
 ) -> dict[str, Any]:
     """Read a local text or code file with 1-based line numbers."""
     target = _resolve_path(file_path)
@@ -123,7 +123,7 @@ async def read_file_tool(
         raise FileNotFoundError(f"File not found: {target}")
 
     start = max(1, start_line)
-    end = max(start, min(end_line, start + 199))
+    end = max(start, min(end_line, start + 159))
 
     text = target.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
@@ -131,7 +131,7 @@ async def read_file_tool(
     selected = lines[start - 1 : end]
     numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(selected, start=start))
 
-    max_chars = 10_000
+    max_chars = 5_000
     truncated = False
     if len(numbered) > max_chars:
         numbered = f"{numbered[:max_chars]}\n... [truncated; request a narrower line range]"

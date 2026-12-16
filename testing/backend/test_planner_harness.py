@@ -182,9 +182,9 @@ def test_thinking_toggle_controls_qwen3_reasoning_settings() -> None:
     settings_off = getattr(model_off, "settings", None) or {}
     settings_on = getattr(model_on, "settings", None) or {}
     assert settings_off.get("openai_reasoning_effort") == "none"
-    assert settings_off.get("max_tokens") == 8192
+    assert settings_off.get("max_tokens") == 4096
     assert "openai_reasoning_effort" not in settings_on
-    assert settings_on.get("max_tokens") == 8192
+    assert settings_on.get("max_tokens") == 4096
 
 
 @pytest.mark.asyncio
@@ -263,6 +263,50 @@ async def test_rolling_session_memory_compacts_older_turns(tmp_path: Path) -> No
     assert "ALPHA-0" in stored_summary
     assert "Earlier session memory:" in captured_prompts[0]
     assert "ALPHA-0" in captured_prompts[0]
+
+
+def test_compact_in_turn_history_bounds_context() -> None:
+    """In-turn history compaction keeps older tool loops safely under 8192 tokens."""
+    from pydantic_ai.messages import (
+        ModelRequest,
+        ModelResponse,
+        TextPart,
+        ToolCallPart,
+        ToolReturnPart,
+        UserPromptPart,
+    )
+
+    from app.modules.planner.service.harness_service import (
+        _compact_in_turn_history,
+        _estimate_message_chars,
+    )
+
+    messages: list[object] = [ModelRequest(parts=[UserPromptPart(content="Inspect D:\\company")])]
+    for idx in range(12):
+        call_id = f"call_{idx}"
+        messages.append(
+            ModelResponse(parts=[ToolCallPart(tool_name="read_file_tool", args={"file_path": f"f{idx}.py"}, tool_call_id=call_id)])
+        )
+        messages.append(
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="read_file_tool",
+                        content=("X" * 8000) + f"_END_{idx}",
+                        tool_call_id=call_id,
+                    )
+                ]
+            )
+        )
+    messages.append(ModelResponse(parts=[TextPart(content="Latest step")]))
+
+    original_chars = sum(_estimate_message_chars(m) for m in messages)
+    compacted = _compact_in_turn_history(messages)
+    total_chars = sum(_estimate_message_chars(m) for m in compacted)
+    assert total_chars <= 9_500
+    assert total_chars < original_chars
+    assert "Inspect" in str(compacted[0].parts[0].content)
+    assert "[compacted]" in str(compacted[2].parts[0].content)
 
 
 @pytest.mark.integration

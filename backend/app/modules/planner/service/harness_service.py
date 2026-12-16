@@ -56,9 +56,14 @@ from app.modules.vision_ocr.service.vision_service import get_vision_service
 
 try:
     from pydantic_ai import Agent
+    from pydantic_ai.capabilities import ProcessHistory as _ProcessHistory
+    from pydantic_ai.messages import ModelRequest as _ModelRequest, ToolReturnPart as _ToolReturnPart
     from pydantic_ai.usage import UsageLimits as _UsageLimits
 except ImportError:  # pragma: no cover - optional in minimal test environments
     Agent = None  # type: ignore[assignment,misc]
+    _ProcessHistory = None  # type: ignore[assignment,misc]
+    _ModelRequest = None  # type: ignore[assignment,misc]
+    _ToolReturnPart = None  # type: ignore[assignment,misc]
     _UsageLimits = None  # type: ignore[assignment,misc]
 
 try:
@@ -220,6 +225,91 @@ _ALL_TOOLS: list[Callable[..., Any]] = [
 ]
 
 
+def _estimate_message_chars(message: Any) -> int:
+    """Rough character length of all parts in a PydanticAI ModelMessage."""
+    total = 0
+    for part in getattr(message, "parts", ()):
+        content = getattr(part, "content", None)
+        if content is not None:
+            total += len(str(content))
+        args = getattr(part, "args", None)
+        if args is not None:
+            total += len(str(args))
+    return total
+
+
+def _compact_in_turn_history(messages: list[Any], max_total_chars: int = 9_000) -> list[Any]:
+    """Keep in-turn tool-loop history well inside Ollama's 8192-token context window.
+
+    Preserves the initial system+user message (index 0) and the latest 2 messages
+    while compacting older tool outputs, dropping oldest middle pairs, and capping
+    multi-tool return bursts so prompt + tool schemas always stay comfortably below 8192 tokens.
+    """
+    if len(messages) <= 2:
+        return messages
+
+    compacted: list[Any] = [messages[0]]
+    middle = messages[1:-2]
+    tail = list(messages[-2:])
+
+    for msg in middle:
+        if _ModelRequest is not None and _ToolReturnPart is not None and isinstance(msg, _ModelRequest):
+            new_parts = []
+            changed = False
+            for part in msg.parts:
+                if isinstance(part, _ToolReturnPart):
+                    text = str(part.content)
+                    if len(text) > 300:
+                        part = _ToolReturnPart(
+                            tool_name=part.tool_name,
+                            content=f"{text[:220]}... [compacted]",
+                            tool_call_id=part.tool_call_id,
+                            metadata=part.metadata,
+                            timestamp=part.timestamp,
+                        )
+                        changed = True
+                new_parts.append(part)
+            if changed:
+                msg = _ModelRequest(parts=new_parts, instructions=msg.instructions)
+        compacted.append(msg)
+
+    compacted.extend(tail)
+
+    # Drop oldest middle response+request pairs if total size still risks overflowing n_ctx.
+    while len(compacted) > 3 and sum(_estimate_message_chars(m) for m in compacted) > max_total_chars:
+        if len(compacted) >= 5:
+            del compacted[1:3]
+        else:
+            del compacted[1]
+
+    # Guard against multi-tool return bursts in the latest message exceeding budget.
+    if sum(_estimate_message_chars(m) for m in compacted) > max_total_chars:
+        for idx in range(1, len(compacted)):
+            msg = compacted[idx]
+            if _ModelRequest is not None and _ToolReturnPart is not None and isinstance(msg, _ModelRequest):
+                tool_returns = [p for p in msg.parts if isinstance(p, _ToolReturnPart)]
+                per_part_cap = max(800, 6_000 // max(1, len(tool_returns)))
+                new_parts = []
+                changed = False
+                for part in msg.parts:
+                    if isinstance(part, _ToolReturnPart):
+                        text = str(part.content)
+                        if len(text) > per_part_cap:
+                            part = _ToolReturnPart(
+                                tool_name=part.tool_name,
+                                content=f"{text[:per_part_cap]}\n... [truncated to fit context]",
+                                tool_call_id=part.tool_call_id,
+                                metadata=part.metadata,
+                                timestamp=part.timestamp,
+                            )
+                            changed = True
+                    new_parts.append(part)
+                if changed:
+                    compacted[idx] = _ModelRequest(parts=new_parts, instructions=msg.instructions)
+
+    return compacted
+
+
 def _build_openai_model(model_id: str, base_url: str, thinking: bool = False) -> Any:
     """Construct a PydanticAI OpenAI-compatible model targeting local Ollama."""
     if _OpenAIModel is None:
@@ -230,7 +320,7 @@ def _build_openai_model(model_id: str, base_url: str, thinking: bool = False) ->
     # Disable reasoning when thinking=False for fast chat/tool steps; set generous max_tokens
     # so multi-step agent responses aren't cut off by a small provider default.
     if _OpenAIChatModelSettings is not None:
-        settings_kwargs: dict[str, Any] = {"max_tokens": 8192}
+        settings_kwargs: dict[str, Any] = {"max_tokens": 4096}
         if not thinking and model_id.startswith("qwen3"):
             settings_kwargs["openai_reasoning_effort"] = "none"
         model_settings = _OpenAIChatModelSettings(**settings_kwargs)
@@ -728,7 +818,14 @@ class WorkbenchHarness:
             thinking=thinking,
         )
         effective_prompt = system_prompt if system_prompt is not None else _AGENT_SYSTEM_PROMPT
-        agent: Any = Agent(model=model, system_prompt=effective_prompt)
+        capabilities = (
+            [_ProcessHistory(_compact_in_turn_history)] if _ProcessHistory is not None else None
+        )
+        agent: Any = Agent(
+            model=model,
+            system_prompt=effective_prompt,
+            capabilities=capabilities,
+        )
 
         equipped_tools = _ALL_TOOLS if tools is None else tools
         if hasattr(agent, "tool_plain"):
