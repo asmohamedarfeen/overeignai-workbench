@@ -132,10 +132,19 @@ _AGENT_KEYWORDS: tuple[str, ...] = (
     "embed",
     "embedding",
     "vector",
+    # Workspace / folder / file operations
+    "folder",
+    "directory",
+    "workspace",
+    "list files",
+    "read file",
+    "edit file",
+    "write file",
+    "create file",
 )
 
 _FILE_PATH_PATTERN = re.compile(
-    r"(?:^|\s)(?:/[\w./-]+|[\w.-]+\."
+    r"(?:^|\s)(?:[A-Za-z]:[/\\][\w./\\-]+|/[\w./-]+|[\w.-]+\."
     r"(?:py|ts|tsx|js|pdf|png|jpg|jpeg|docx|pptx|xlsx|csv|json|yaml|yml|md))(?:\s|$)"
 )
 
@@ -167,6 +176,7 @@ def classify_task(
     prompt: str,
     mode: AgentMode,
     has_file: bool = False,
+    has_workspace: bool = False,
 ) -> tuple[IntentKind, str]:
     """Classify a prompt into ``(intent, task_type)`` for the session harness.
 
@@ -183,7 +193,7 @@ def classify_task(
 
     router = get_router_service()
 
-    if mode in ("build", "plan") or has_file:
+    if mode in ("build", "plan") or has_file or has_workspace:
         task_type, _ = router.classify_task(RouteRequest(prompt=prompt, has_image=has_file))
         if mode == "plan" and task_type == "routing":
             task_type = "planning"

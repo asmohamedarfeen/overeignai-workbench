@@ -31,6 +31,10 @@ class TaskRequest(BaseModel):
         default=None,
         description="Optional local file path for OCR or document processing.",
     )
+    workspace_path: str | None = Field(
+        default=None,
+        description="Optional local folder path for workspace file operations.",
+    )
     max_steps: int = Field(
         default=6,
         ge=1,
