@@ -34,6 +34,15 @@ from app.modules.planner.schemas.planner_schema import (
     ToolCallRecord,
 )
 from app.modules.planner.service.classifier import classify_task
+from app.modules.planner.service.workspace_tools import (
+    edit_file_tool,
+    list_directory_tool,
+    read_file_tool,
+    reset_active_workspace,
+    search_files_tool,
+    set_active_workspace,
+    write_file_tool,
+)
 from app.modules.rag.schemas.rag_schema import SearchRequest
 from app.modules.rag.service.rag_service import get_rag_service
 from app.modules.router.schemas.router_schema import RouteDecision, RouteRequest, TaskType
@@ -46,8 +55,10 @@ from app.modules.vision_ocr.service.vision_service import get_vision_service
 
 try:
     from pydantic_ai import Agent
+    from pydantic_ai.usage import UsageLimits as _UsageLimits
 except ImportError:  # pragma: no cover - optional in minimal test environments
     Agent = None  # type: ignore[assignment,misc]
+    _UsageLimits = None  # type: ignore[assignment,misc]
 
 try:
     from pydantic_ai.models.openai import (
@@ -81,6 +92,11 @@ _CHAT_SYSTEM_PROMPT = (
 _AGENT_SYSTEM_PROMPT = (
     "You are SovereignAI Workbench, an air-gapped enterprise AI assistant. "
     "Execute the user's task accurately using only local tools and models.\n\n"
+    "Execution workflow (Plan -> Build -> Verify):\n"
+    "1. Plan: Inspect existing files, folders, or knowledge base docs before editing.\n"
+    "2. Build: Make targeted, minimal edits with edit_file_tool or write_file_tool.\n"
+    "3. Verify: Re-read modified sections or run checks via sandbox_exec_tool to confirm "
+    "everything works, and report only directly observed results.\n\n"
     "Available local tools (use whichever are equipped for this mode):\n"
     "- rag_search_tool: Search the internal Knowledge Base, SOPs, and engineering manuals.\n"
     "- sandbox_exec_tool: Run and verify Python or bash code in the isolated "
@@ -89,7 +105,12 @@ _AGENT_SYSTEM_PROMPT = (
     "- vision_analyze_tool: Analyze diagrams, P&IDs, schematics, or photos.\n"
     "- generate_document_tool: Create downloadable .docx, .pptx, .xlsx, .md, "
     "or .json deliverables.\n"
-    "- embed_text_tool: Generate local vector embeddings via Ollama."
+    "- embed_text_tool: Generate local vector embeddings via Ollama.\n"
+    "- list_directory_tool: List files and subdirectories in a local folder.\n"
+    "- read_file_tool: Read a local file with line numbers.\n"
+    "- search_files_tool: Search for text across files in a local folder.\n"
+    "- write_file_tool: Create or overwrite a file inside the workspace.\n"
+    "- edit_file_tool: Replace an exact text block in an existing file."
 )
 
 _PLAN_SYSTEM_PROMPT = (
@@ -178,6 +199,9 @@ _READ_ONLY_TOOLS: list[Callable[..., Any]] = [
     rag_search_tool,
     ocr_extract_tool,
     vision_analyze_tool,
+    list_directory_tool,
+    read_file_tool,
+    search_files_tool,
 ]
 
 _ALL_TOOLS: list[Callable[..., Any]] = [
@@ -187,6 +211,11 @@ _ALL_TOOLS: list[Callable[..., Any]] = [
     vision_analyze_tool,
     generate_document_tool,
     embed_text_tool,
+    list_directory_tool,
+    read_file_tool,
+    search_files_tool,
+    write_file_tool,
+    edit_file_tool,
 ]
 
 
@@ -197,9 +226,13 @@ def _build_openai_model(model_id: str, base_url: str, thinking: bool = False) ->
 
     model_settings: Any = None
     # Qwen3/Qwen3.5 enable thinking by default in Ollama, burning 800+ hidden tokens per turn.
-    # Disable reasoning when thinking=False for fast chat/tool steps; allow it when thinking=True.
-    if not thinking and model_id.startswith("qwen3") and _OpenAIChatModelSettings is not None:
-        model_settings = _OpenAIChatModelSettings(openai_reasoning_effort="none")
+    # Disable reasoning when thinking=False for fast chat/tool steps; set generous max_tokens
+    # so multi-step agent responses aren't cut off by a small provider default.
+    if _OpenAIChatModelSettings is not None:
+        settings_kwargs: dict[str, Any] = {"max_tokens": 4096 if thinking else 2048}
+        if not thinking and model_id.startswith("qwen3"):
+            settings_kwargs["openai_reasoning_effort"] = "none"
+        model_settings = _OpenAIChatModelSettings(**settings_kwargs)
 
     if _OllamaProvider is not None:
         provider = _OllamaProvider(base_url=base_url, api_key="ollama")
@@ -224,13 +257,26 @@ def _format_prompt_with_context(
     prompt: str,
     history: list[ChatMessage],
     file_path: str | None = None,
+    workspace_path: str | None = None,
 ) -> str:
-    """Format the user prompt with recent conversation history and optional file context."""
+    """Format the user prompt with recent conversation history and optional file/workspace context."""
     parts: list[str] = []
     if history:
-        recent = history[-10:]
-        formatted_history = "\n".join(f"{msg.role.capitalize()}: {msg.content}" for msg in recent)
-        parts.append(f"Recent conversation:\n{formatted_history}")
+        recent = history[-12:]
+        formatted_turns: list[str] = []
+        for msg in recent:
+            content = msg.content.strip()
+            if len(content) > 1500:
+                content = f"{content[:1497]}..."
+            formatted_turns.append(f"{msg.role.capitalize()}: {content}")
+        parts.append("Recent conversation:\n" + "\n".join(formatted_turns))
+
+    if workspace_path:
+        parts.append(
+            f"Active workspace folder: {workspace_path}\n"
+            "Use list_directory_tool, read_file_tool, search_files_tool, write_file_tool, "
+            "and edit_file_tool to inspect and work on files in this folder."
+        )
 
     if file_path:
         parts.append(
@@ -370,9 +416,19 @@ class SessionLoop:
         if req.session_id:
             existing = repo.get_session(req.session_id)
             if existing is not None:
-                history = req.history or [
-                    ChatMessage(role=msg.role, content=msg.content) for msg in existing.messages
-                ]
+                if existing.messages:
+                    history: list[ChatMessage] = []
+                    for msg in existing.messages:
+                        content = msg.content
+                        if msg.role == "assistant" and msg.tool_calls:
+                            tool_notes = "; ".join(
+                                f"{tc.tool_name}({tc.status}): {_summarize(tc.output_summary, 120)}"
+                                for tc in msg.tool_calls[:5]
+                            )
+                            content = f"{content}\n[Tools used: {tool_notes}]"
+                        history.append(ChatMessage(role=msg.role, content=content))
+                else:
+                    history = list(req.history)
                 return existing.id, history
             created = repo.create_session(mode=req.mode, session_id=req.session_id)
             return created.id, list(req.history)
@@ -424,7 +480,10 @@ class SessionLoop:
         repo = self._harness.session_repo
 
         has_file = req.file_path is not None
-        intent, task_type = classify_task(req.prompt, req.mode, has_file=has_file)
+        has_workspace = bool(req.workspace_path and req.workspace_path.strip())
+        intent, task_type = classify_task(
+            req.prompt, req.mode, has_file=has_file, has_workspace=has_workspace
+        )
         decision = self._select_model(req.prompt, intent, task_type, has_file=has_file)
 
         get_audit_service().record_event(
@@ -464,6 +523,7 @@ class SessionLoop:
         status = "completed"
         final_output = ""
         tool_calls: list[ToolCallRecord] = []
+        models_used: list[str] = [decision.model_id]
 
         if intent == "chat":
             prompt_text = _format_prompt_with_context(req.prompt, history)
@@ -478,9 +538,27 @@ class SessionLoop:
             except ValueError:
                 raise
             except Exception as exc:
-                status = "failed"
-                final_output = f"Chat execution error: {exc}"
-                _logger.warning(f"Chat task {task_id} failed: {exc}")
+                if decision.model_id != "qwen3.5:4b":
+                    _logger.warning(
+                        f"Chat model {decision.model_id} failed ({exc}); falling back to qwen3.5:4b"
+                    )
+                    try:
+                        models_used.append("qwen3.5:4b")
+                        final_output = await self._harness.run_agent_prompt(
+                            model_id="qwen3.5:4b",
+                            prompt=prompt_text,
+                            tools=[],
+                            system_prompt=_CHAT_SYSTEM_PROMPT,
+                            thinking=req.thinking,
+                        )
+                    except Exception as fb_exc:
+                        status = "failed"
+                        final_output = f"Chat execution error: {fb_exc}"
+                        _logger.warning(f"Chat task {task_id} fallback failed: {fb_exc}")
+                else:
+                    status = "failed"
+                    final_output = f"Chat execution error: {exc}"
+                    _logger.warning(f"Chat task {task_id} failed: {exc}")
         else:
             event_queue: asyncio.Queue[StepEvent | None] = asyncio.Queue()
             tracker = _ToolCallTracker(
@@ -491,18 +569,56 @@ class SessionLoop:
             base_tools = _READ_ONLY_TOOLS if req.mode == "plan" else _ALL_TOOLS
             wrapped_tools = [tracker.wrap(tool) for tool in base_tools]
             system_prompt = _PLAN_SYSTEM_PROMPT if req.mode == "plan" else _AGENT_SYSTEM_PROMPT
-            prompt_text = _format_prompt_with_context(req.prompt, history, file_path=req.file_path)
+            prompt_text = _format_prompt_with_context(
+                req.prompt,
+                history,
+                file_path=req.file_path,
+                workspace_path=req.workspace_path,
+            )
 
             async def _execute_agent() -> str:
+                ws_token = set_active_workspace(req.workspace_path)
                 try:
-                    return await self._harness.run_agent_prompt(
-                        model_id=decision.model_id,
-                        prompt=prompt_text,
-                        tools=wrapped_tools,
-                        system_prompt=system_prompt,
-                        thinking=req.thinking,
-                    )
+                    try:
+                        return await self._harness.run_agent_prompt(
+                            model_id=decision.model_id,
+                            prompt=prompt_text,
+                            tools=wrapped_tools,
+                            system_prompt=system_prompt,
+                            thinking=req.thinking,
+                            max_steps=req.max_steps,
+                        )
+                    except ValueError:
+                        raise
+                    except Exception as exc:
+                        if decision.model_id == "qwen3.5:4b":
+                            raise
+                        _logger.warning(
+                            f"Agent model {decision.model_id} failed ({exc}); "
+                            "falling back to qwen3.5:4b with preserved progress"
+                        )
+                        models_used.append("qwen3.5:4b")
+                        fallback_prompt = prompt_text
+                        if tracker.records:
+                            progress = "\n".join(
+                                f"- {tc.tool_name} ({tc.status}): {tc.output_summary}"
+                                for tc in tracker.records
+                            )
+                            fallback_prompt = (
+                                f"{prompt_text}\n\n"
+                                f"Completed steps before model switch (do not redo completed work):\n"
+                                f"{progress}"
+                            )
+                        return await self._harness.run_agent_prompt(
+                            model_id="qwen3.5:4b",
+                            prompt=fallback_prompt,
+                            tools=wrapped_tools,
+                            system_prompt=system_prompt,
+                            thinking=req.thinking,
+                            max_steps=req.max_steps,
+                        )
                 finally:
+                    reset_active_workspace(ws_token)
                     await event_queue.put(None)
 
             agent_task = asyncio.create_task(_execute_agent())
@@ -523,11 +639,12 @@ class SessionLoop:
 
             tool_calls = tracker.records
 
+        active_model = models_used[-1]
         repo.append_message(
             session_id=session_id,
             role="assistant",
             content=final_output,
-            model_id=decision.model_id,
+            model_id=active_model,
             intent=intent,
             tool_calls=tool_calls,
         )
@@ -541,7 +658,8 @@ class SessionLoop:
                 "task_id": task_id,
                 "session_id": session_id,
                 "intent": intent,
-                "model_id": decision.model_id,
+                "model_id": active_model,
+                "models_used": models_used,
                 "tool_call_count": len(tool_calls),
             },
         )
@@ -555,7 +673,7 @@ class SessionLoop:
             intent=intent,
             final_output=final_output,
             tool_calls=tool_calls,
-            models_used=[decision.model_id],
+            models_used=models_used,
             external_calls=int(egress_stats["external_calls"]),
         )
         yield StepEvent(event="task_completed", data=result.model_dump())
@@ -612,6 +730,7 @@ class WorkbenchHarness:
         tools: list[Any] | None = None,
         system_prompt: str | None = None,
         thinking: bool = False,
+        max_steps: int = 6,
     ) -> str:
         """Execute a prompt against the local PydanticAI agent."""
         settings = get_settings()
@@ -625,7 +744,10 @@ class WorkbenchHarness:
             system_prompt=system_prompt,
             thinking=thinking,
         )
-        result = await agent.run(prompt)
+        run_kwargs: dict[str, Any] = {}
+        if _UsageLimits is not None and tools:
+            run_kwargs["usage_limits"] = _UsageLimits(request_limit=max(max_steps * 2, 8))
+        result = await agent.run(prompt, **run_kwargs)
         output = getattr(result, "output", None)
         if output is None:
             output = getattr(result, "data", "")

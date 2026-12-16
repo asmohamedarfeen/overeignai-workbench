@@ -16,6 +16,7 @@ import {
   ChevronRight,
   Copy,
   Eye,
+  FolderOpen,
   Paperclip,
   ScanText,
   Sparkles,
@@ -233,6 +234,7 @@ export function WorkbenchPage() {
     refreshTelemetry,
     appendMessage,
     setThreadSessionId,
+    setThreadWorkspacePath,
     updateLastAssistantMessage,
   } = useWorkbenchStore();
 
@@ -255,6 +257,7 @@ export function WorkbenchPage() {
   const [visionMode, setVisionMode] = useState<"ocr" | "vision">("ocr");
   const [analyzingFile, setAnalyzingFile] = useState(false);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [showFolderInput, setShowFolderInput] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -267,6 +270,7 @@ export function WorkbenchPage() {
       state.threads[0],
     [state.threads, state.activeThreadId],
   );
+  const workspacePath = activeThread?.workspacePath ?? "";
 
   // Auto-resize composer textarea
   useEffect(() => {
@@ -416,7 +420,8 @@ export function WorkbenchPage() {
       prompt: enrichedPrompt,
       session_id: activeThread.sessionId ?? null,
       mode: agentMode,
-      max_steps: 4,
+      workspace_path: workspacePath.trim() || null,
+      max_steps: 8,
       thinking: thinkingEnabled,
       history,
     });
@@ -586,6 +591,38 @@ export function WorkbenchPage() {
             </div>
           )}
 
+          {(showFolderInput || workspacePath.trim().length > 0) && (
+            <div className="flex items-center gap-2 rounded-lg border border-slate-800 bg-[#0b1120] px-3 py-1.5 text-xs">
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+              <span className="shrink-0 text-slate-400">Workspace:</span>
+              <input
+                type="text"
+                aria-label="Workspace folder path"
+                value={workspacePath}
+                onChange={(e) => {
+                  if (activeThread) {
+                    setThreadWorkspacePath(activeThread.id, e.target.value);
+                  }
+                }}
+                placeholder="e.g. D:\company or C:\projects\myapp"
+                className="min-w-0 flex-1 bg-transparent font-mono text-xs text-slate-200 placeholder-slate-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                aria-label="Clear workspace folder"
+                onClick={() => {
+                  if (activeThread) {
+                    setThreadWorkspacePath(activeThread.id, "");
+                  }
+                  setShowFolderInput(false);
+                }}
+                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {selectedFile && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0b1120] px-3 py-2 text-xs">
               <div className="flex items-center gap-2 min-w-0">
@@ -681,6 +718,19 @@ export function WorkbenchPage() {
                 >
                   <Brain className="h-3.5 w-3.5" />
                   <span>Thinking: {thinkingEnabled ? "On" : "Off"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowFolderInput((prev) => !prev)}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                    workspacePath.trim().length > 0 || showFolderInput
+                      ? "border-cyan-500/40 bg-cyan-500/10 text-cyan-300"
+                      : "border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-700 hover:text-slate-100"
+                  }`}
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-cyan-400" />
+                  <span>{workspacePath.trim() ? "Folder Set" : "Folder"}</span>
                 </button>
 
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:text-slate-100">

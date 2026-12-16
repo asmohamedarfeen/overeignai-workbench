@@ -180,9 +180,50 @@ def test_thinking_toggle_controls_qwen3_reasoning_settings() -> None:
     model_on = _build_openai_model("qwen3.5:4b", "http://127.0.0.1:11434/v1", thinking=True)
 
     settings_off = getattr(model_off, "settings", None) or {}
-    settings_on = getattr(model_on, "settings", None)
+    settings_on = getattr(model_on, "settings", None) or {}
     assert settings_off.get("openai_reasoning_effort") == "none"
-    assert settings_on is None
+    assert settings_off.get("max_tokens") == 2048
+    assert "openai_reasoning_effort" not in settings_on
+    assert settings_on.get("max_tokens") == 4096
+
+
+@pytest.mark.asyncio
+async def test_auto_mode_fallback_preserves_progress(tmp_path: Path) -> None:
+    """When qwen3.5:9b fails mid-turn, Auto mode falls back to qwen3.5:4b with progress."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
+    seen_prompts: list[tuple[str, str]] = []
+
+    async def _fake_run(
+        model_id: str,
+        prompt: str,
+        tools: list[object] | None = None,
+        system_prompt: str | None = None,
+        thinking: bool = False,
+        max_steps: int = 6,
+    ) -> str:
+        seen_prompts.append((model_id, prompt))
+        if model_id == "qwen3.5:9b":
+            if tools:
+                list_tool = next(t for t in tools if t.__name__ == "list_directory_tool")
+                await list_tool(folder_path=".")  # simulate partial completed tool work
+            raise RuntimeError("Simulated 9b timeout")
+        return "Completed after fallback."
+
+    with patch.object(harness, "run_agent_prompt", side_effect=_fake_run):
+        result = await harness.run_task(
+            TaskRequest(
+                prompt="Create an architecture roadmap for the workspace",
+                mode="auto",
+                workspace_path=str(tmp_path),
+            )
+        )
+
+    assert result.status == "completed"
+    assert result.models_used == ["qwen3.5:9b", "qwen3.5:4b"]
+    assert len(result.tool_calls) == 1
+    assert "Completed steps before model switch" in seen_prompts[1][1]
+    assert result.final_output == "Completed after fallback."
 
 
 @pytest.mark.integration

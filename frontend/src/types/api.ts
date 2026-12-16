@@ -53,6 +53,7 @@ export interface TaskRequest {
   session_id?: string | null;
   mode?: AgentMode;
   file_path?: string | null;
+  workspace_path?: string | null;
   max_steps?: number;
   thinking?: boolean;
   history?: ChatMessage[];
@@ -87,6 +88,7 @@ export interface ConversationThread {
   sessionId?: string;
   title: string;
   messages: ThreadMessage[];
+  workspacePath?: string;
   updatedAt: string;
 }
 
@@ -119,7 +121,8 @@ export interface TaskResult {
 
 /** Summary metadata for a persisted backend session. */
 export interface SessionInfo {
-  session_id: string;
+  id?: string;
+  session_id?: string;
   title?: string;
   mode?: AgentMode;
   created_at?: string;
@@ -130,11 +133,13 @@ export interface SessionInfo {
 /** Detailed backend session payload including conversation history. */
 export interface SessionDetail extends SessionInfo {
   messages?: Array<{
+    id?: string;
     role: "user" | "assistant";
     content: string;
     created_at?: string;
     intent?: IntentKind;
     mode?: AgentMode;
+    model_id?: string | null;
     tool_calls?: ToolCallRecord[];
     models_used?: string[];
   }>;

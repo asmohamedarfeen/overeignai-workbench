@@ -8,6 +8,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
@@ -33,7 +34,14 @@ const ROUTE_TITLES: Record<string, string> = {
 export function AppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { state, refreshTelemetry, createThread, selectThread } = useWorkbenchStore();
+  const {
+    state,
+    refreshTelemetry,
+    createThread,
+    selectThread,
+    deleteThread,
+    loadSessions,
+  } = useWorkbenchStore();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   useEffect(() => {
@@ -42,13 +50,14 @@ export function AppLayout() {
 
   useEffect(() => {
     void refreshTelemetry();
+    void loadSessions();
     const timer = window.setInterval(() => {
       void refreshTelemetry();
     }, 30000);
     return () => {
       window.clearInterval(timer);
     };
-  }, [refreshTelemetry]);
+  }, [refreshTelemetry, loadSessions]);
 
   const handleNewThread = () => {
     createThread();
@@ -142,31 +151,43 @@ export function AppLayout() {
               const isActive =
                 thread.id === state.activeThreadId && location.pathname === "/";
               return (
-                <button
+                <div
                   key={thread.id}
-                  type="button"
-                  onClick={() => handleSelectThread(thread.id)}
-                  aria-current={isActive ? "page" : undefined}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                  className={`group flex w-full items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition ${
                     isActive
                       ? "border border-cyan-500/35 bg-cyan-500/10 text-slate-100"
                       : "border border-transparent text-slate-400 hover:bg-slate-900/80 hover:text-slate-200"
                   }`}
                 >
-                  <MessageSquare
-                    className={`h-3.5 w-3.5 shrink-0 ${
-                      isActive ? "text-cyan-400" : "text-slate-500"
-                    }`}
-                  />
-                  <span className="min-w-0 flex-1 truncate font-medium">
-                    {thread.title}
-                  </span>
-                  {thread.messages.length > 0 && (
-                    <span className="shrink-0 rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-slate-400">
-                      {thread.messages.length}
+                  <button
+                    type="button"
+                    onClick={() => handleSelectThread(thread.id)}
+                    aria-current={isActive ? "page" : undefined}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                  >
+                    <MessageSquare
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        isActive ? "text-cyan-400" : "text-slate-500"
+                      }`}
+                    />
+                    <span className="min-w-0 flex-1 truncate font-medium">
+                      {thread.title}
                     </span>
-                  )}
-                </button>
+                    {thread.messages.length > 0 && (
+                      <span className="shrink-0 rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-slate-400">
+                        {thread.messages.length}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${thread.title}`}
+                    onClick={() => void deleteThread(thread.id)}
+                    className="shrink-0 rounded p-1 text-slate-500 opacity-0 transition hover:bg-slate-800 hover:text-rose-400 group-hover:opacity-100"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
               );
             })}
           </div>

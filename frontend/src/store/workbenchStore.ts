@@ -7,13 +7,20 @@ import {
   type ReactNode,
 } from "react";
 import { getSovereignty } from "../services/auditService";
-import { getHealth, listModels } from "../services/workbenchService";
+import {
+  deleteSession,
+  getHealth,
+  getSession,
+  listModels,
+  listSessions,
+} from "../services/workbenchService";
 import type {
   AgentMode,
   ConversationThread,
   HealthResponse,
   IntentKind,
   ModelInfo,
+  SessionInfo,
   SovereigntyStatus,
   StepEvent,
   TaskResult,
@@ -22,6 +29,30 @@ import type {
 } from "../types/api";
 
 const DEFAULT_THREAD_TITLE = "New Session";
+const WORKSPACE_STORAGE_KEY = "sovereign_thread_workspaces";
+
+function loadWorkspaceMap(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveWorkspaceForSession(sessionId: string, path: string): void {
+  try {
+    const map = loadWorkspaceMap();
+    if (path.trim()) {
+      map[sessionId] = path.trim();
+    } else {
+      delete map[sessionId];
+    }
+    window.localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
 
 function generateThreadId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -99,6 +130,13 @@ type WorkbenchAction =
   | { type: "CREATE_THREAD"; payload: ConversationThread }
   | { type: "SELECT_THREAD"; payload: string }
   | { type: "SET_THREAD_SESSION_ID"; payload: { threadId: string; sessionId: string } }
+  | { type: "SET_THREAD_WORKSPACE_PATH"; payload: { threadId: string; workspacePath: string } }
+  | { type: "HYDRATE_SESSIONS"; payload: SessionInfo[] }
+  | {
+      type: "HYDRATE_THREAD_MESSAGES";
+      payload: { threadId: string; messages: ThreadMessage[] };
+    }
+  | { type: "DELETE_THREAD"; payload: string }
   | { type: "APPEND_MESSAGE"; payload: { threadId: string; message: ThreadMessage } }
   | {
       type: "UPDATE_LAST_ASSISTANT_MESSAGE";
@@ -295,12 +333,92 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
     }
     case "SET_THREAD_SESSION_ID": {
       const { threadId, sessionId } = action.payload;
+      const target = state.threads.find((t) => t.id === threadId);
+      if (target?.workspacePath) {
+        saveWorkspaceForSession(sessionId, target.workspacePath);
+      }
       return {
         ...state,
         sessionId,
         threads: state.threads.map((thread) =>
           thread.id === threadId ? { ...thread, sessionId } : thread,
         ),
+      };
+    }
+    case "SET_THREAD_WORKSPACE_PATH": {
+      const { threadId, workspacePath } = action.payload;
+      const target = state.threads.find((t) => t.id === threadId);
+      if (target?.sessionId) {
+        saveWorkspaceForSession(target.sessionId, workspacePath);
+      }
+      return {
+        ...state,
+        threads: state.threads.map((thread) =>
+          thread.id === threadId ? { ...thread, workspacePath } : thread,
+        ),
+      };
+    }
+    case "HYDRATE_SESSIONS": {
+      const workspaceMap = loadWorkspaceMap();
+      const existingBySession = new Map(
+        state.threads
+          .filter((t) => t.sessionId)
+          .map((t) => [t.sessionId as string, t]),
+      );
+      const localDrafts = state.threads.filter((t) => !t.sessionId);
+      const syncedThreads: ConversationThread[] = [];
+      for (const s of action.payload) {
+        const sid = s.id ?? s.session_id;
+        if (!sid) continue;
+        const existing = existingBySession.get(sid);
+        if (existing) {
+          syncedThreads.push({
+            ...existing,
+            title: s.title || existing.title,
+            updatedAt: s.updated_at || existing.updatedAt,
+          });
+        } else {
+          syncedThreads.push({
+            id: `session-${sid}`,
+            sessionId: sid,
+            title: s.title || DEFAULT_THREAD_TITLE,
+            messages: [],
+            workspacePath: workspaceMap[sid],
+            updatedAt: s.updated_at || new Date().toISOString(),
+          });
+        }
+      }
+      const merged = [...localDrafts, ...syncedThreads];
+      if (merged.length === 0) {
+        return state;
+      }
+      const activeStillExists = merged.some((t) => t.id === state.activeThreadId);
+      return {
+        ...state,
+        threads: merged,
+        activeThreadId: activeStillExists ? state.activeThreadId : merged[0].id,
+      };
+    }
+    case "HYDRATE_THREAD_MESSAGES": {
+      const { threadId, messages } = action.payload;
+      return {
+        ...state,
+        threads: state.threads.map((thread) =>
+          thread.id === threadId && thread.messages.length === 0
+            ? { ...thread, messages }
+            : thread,
+        ),
+      };
+    }
+    case "DELETE_THREAD": {
+      const remaining = state.threads.filter((t) => t.id !== action.payload);
+      const nextThreads = remaining.length > 0 ? remaining : [createEmptyThread()];
+      const nextActiveId =
+        state.activeThreadId === action.payload ? nextThreads[0].id : state.activeThreadId;
+      return {
+        ...state,
+        threads: nextThreads,
+        activeThreadId: nextActiveId,
       };
     }
     case "APPEND_MESSAGE": {
@@ -368,7 +486,10 @@ export interface WorkbenchContextValue {
   resetTask: () => void;
   createThread: () => string;
   selectThread: (id: string) => void;
+  deleteThread: (id: string) => Promise<void>;
+  loadSessions: () => Promise<void>;
   setThreadSessionId: (threadId: string, sessionId: string) => void;
+  setThreadWorkspacePath: (threadId: string, workspacePath: string) => void;
   appendMessage: (threadId: string, message: ThreadMessage) => void;
   updateLastAssistantMessage: (
     threadId: string,
@@ -431,18 +552,77 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const loadSessions = useCallback(async () => {
+    try {
+      const sessions = await listSessions();
+      dispatch({ type: "HYDRATE_SESSIONS", payload: sessions });
+    } catch {
+      // Backend may be starting up; keep local state.
+    }
+  }, []);
+
   const createThread = useCallback(() => {
     const thread = createEmptyThread();
     dispatch({ type: "CREATE_THREAD", payload: thread });
     return thread.id;
   }, []);
 
-  const selectThread = useCallback((id: string) => {
-    dispatch({ type: "SELECT_THREAD", payload: id });
-  }, []);
+  const selectThread = useCallback(
+    (id: string) => {
+      dispatch({ type: "SELECT_THREAD", payload: id });
+      const target = state.threads.find((t) => t.id === id);
+      if (target?.sessionId && target.messages.length === 0) {
+        void getSession(target.sessionId)
+          .then((detail) => {
+            const loaded: ThreadMessage[] = (detail.messages ?? []).map((m, idx) => ({
+              id: m.id ?? `${target.sessionId}-${idx}`,
+              role: m.role,
+              content: m.content,
+              createdAt: m.created_at ?? new Date().toISOString(),
+              intent: m.intent,
+              mode: m.mode,
+              toolCalls: m.tool_calls ?? [],
+              modelsUsed:
+                m.models_used ?? (m.model_id ? [m.model_id] : []),
+            }));
+            dispatch({
+              type: "HYDRATE_THREAD_MESSAGES",
+              payload: { threadId: id, messages: loaded },
+            });
+          })
+          .catch(() => {
+            // Ignore transient load failures.
+          });
+      }
+    },
+    [state.threads],
+  );
+
+  const deleteThread = useCallback(
+    async (id: string) => {
+      const target = state.threads.find((t) => t.id === id);
+      dispatch({ type: "DELETE_THREAD", payload: id });
+      if (target?.sessionId) {
+        saveWorkspaceForSession(target.sessionId, "");
+        try {
+          await deleteSession(target.sessionId);
+        } catch {
+          // Ignore if already deleted.
+        }
+      }
+    },
+    [state.threads],
+  );
 
   const setThreadSessionId = useCallback((threadId: string, sessionId: string) => {
     dispatch({ type: "SET_THREAD_SESSION_ID", payload: { threadId, sessionId } });
+  }, []);
+
+  const setThreadWorkspacePath = useCallback((threadId: string, workspacePath: string) => {
+    dispatch({
+      type: "SET_THREAD_WORKSPACE_PATH",
+      payload: { threadId, workspacePath },
+    });
   }, []);
 
   const appendMessage = useCallback((threadId: string, message: ThreadMessage) => {
@@ -472,7 +652,10 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     resetTask,
     createThread,
     selectThread,
+    deleteThread,
+    loadSessions,
     setThreadSessionId,
+    setThreadWorkspacePath,
     appendMessage,
     updateLastAssistantMessage,
   };
