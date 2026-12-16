@@ -182,9 +182,9 @@ def test_thinking_toggle_controls_qwen3_reasoning_settings() -> None:
     settings_off = getattr(model_off, "settings", None) or {}
     settings_on = getattr(model_on, "settings", None) or {}
     assert settings_off.get("openai_reasoning_effort") == "none"
-    assert settings_off.get("max_tokens") == 16384
+    assert settings_off.get("max_tokens") == 8192
     assert "openai_reasoning_effort" not in settings_on
-    assert settings_on.get("max_tokens") == 16384
+    assert settings_on.get("max_tokens") == 8192
 
 
 @pytest.mark.asyncio
@@ -224,6 +224,45 @@ async def test_auto_mode_fallback_preserves_progress(tmp_path: Path) -> None:
     assert len(result.tool_calls) == 1
     assert "Completed steps before model switch" in seen_prompts[1][1]
     assert result.final_output == "Completed after fallback."
+
+
+@pytest.mark.asyncio
+async def test_rolling_session_memory_compacts_older_turns(tmp_path: Path) -> None:
+    """Sessions with >6 messages persist a rolling context_summary and keep prompts lean."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    session = repo.create_session(title="Long Chat", mode="auto")
+    for idx in range(4):
+        repo.append_message(session.id, "user", f"Turn {idx} requirement: code ALPHA-{idx}")
+        repo.append_message(session.id, "assistant", f"Turn {idx} completed.")
+
+    harness = WorkbenchHarness(session_repo=repo)
+    captured_prompts: list[str] = []
+
+    async def _fake_run(
+        model_id: str,
+        prompt: str,
+        tools: list[object] | None = None,
+        system_prompt: str | None = None,
+        thinking: bool = False,
+        max_steps: int = 6,
+    ) -> str:
+        captured_prompts.append(prompt)
+        return "Summary confirmed."
+
+    with patch.object(harness, "run_agent_prompt", side_effect=_fake_run):
+        result = await harness.run_task(
+            TaskRequest(
+                prompt="What was the earliest requirement?",
+                session_id=session.id,
+                mode="chat",
+            )
+        )
+
+    assert result.status == "completed"
+    stored_summary = repo.get_context_summary(session.id)
+    assert "ALPHA-0" in stored_summary
+    assert "Earlier session memory:" in captured_prompts[0]
+    assert "ALPHA-0" in captured_prompts[0]
 
 
 @pytest.mark.integration

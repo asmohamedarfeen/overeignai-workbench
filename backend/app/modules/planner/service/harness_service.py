@@ -23,6 +23,7 @@ from app.modules.documents.schemas.document_schema import (
 from app.modules.documents.service.document_service import get_document_service
 from app.modules.planner.repository.session_repository import (
     SessionRepository,
+    compact_history_summary,
     get_session_repository,
 )
 from app.modules.planner.schemas.planner_schema import (
@@ -229,7 +230,7 @@ def _build_openai_model(model_id: str, base_url: str, thinking: bool = False) ->
     # Disable reasoning when thinking=False for fast chat/tool steps; set generous max_tokens
     # so multi-step agent responses aren't cut off by a small provider default.
     if _OpenAIChatModelSettings is not None:
-        settings_kwargs: dict[str, Any] = {"max_tokens": 16384}
+        settings_kwargs: dict[str, Any] = {"max_tokens": 8192}
         if not thinking and model_id.startswith("qwen3"):
             settings_kwargs["openai_reasoning_effort"] = "none"
         model_settings = _OpenAIChatModelSettings(**settings_kwargs)
@@ -258,16 +259,20 @@ def _format_prompt_with_context(
     history: list[ChatMessage],
     file_path: str | None = None,
     workspace_path: str | None = None,
+    context_summary: str | None = None,
 ) -> str:
-    """Format the user prompt with recent conversation history and optional file/workspace context."""
+    """Format the user prompt with rolling memory, recent turns, and file/workspace context."""
     parts: list[str] = []
+    if context_summary and context_summary.strip():
+        parts.append(f"Earlier session memory:\n{context_summary.strip()}")
+
     if history:
-        recent = history[-12:]
+        recent = history[-6:]
         formatted_turns: list[str] = []
         for msg in recent:
             content = msg.content.strip()
-            if len(content) > 1500:
-                content = f"{content[:1497]}..."
+            if len(content) > 1200:
+                content = f"{content[:1197]}..."
             formatted_turns.append(f"{msg.role.capitalize()}: {content}")
         parts.append("Recent conversation:\n" + "\n".join(formatted_turns))
 
@@ -410,15 +415,20 @@ class SessionLoop:
         """Bind the session loop to its parent :class:`WorkbenchHarness`."""
         self._harness = harness
 
-    def _ensure_session(self, req: TaskRequest) -> tuple[str, list[ChatMessage]]:
-        """Resolve or create the session in SQLite and return ``(session_id, history)``."""
+    def _ensure_session(self, req: TaskRequest) -> tuple[str, list[ChatMessage], str]:
+        """Resolve or create the session in SQLite and return ``(session_id, history, summary)``."""
         repo = self._harness.session_repo
         if req.session_id:
             existing = repo.get_session(req.session_id)
             if existing is not None:
                 if existing.messages:
+                    summary = compact_history_summary(existing.messages, keep_recent=6)
+                    if summary:
+                        repo.update_context_summary(existing.id, summary)
+                    else:
+                        summary = repo.get_context_summary(existing.id)
                     history: list[ChatMessage] = []
-                    for msg in existing.messages:
+                    for msg in existing.messages[-6:]:
                         content = msg.content
                         if msg.role == "assistant" and msg.tool_calls:
                             tool_notes = "; ".join(
@@ -428,13 +438,14 @@ class SessionLoop:
                             content = f"{content}\n[Tools used: {tool_notes}]"
                         history.append(ChatMessage(role=msg.role, content=content))
                 else:
+                    summary = repo.get_context_summary(existing.id)
                     history = list(req.history)
-                return existing.id, history
+                return existing.id, history, summary
             created = repo.create_session(mode=req.mode, session_id=req.session_id)
-            return created.id, list(req.history)
+            return created.id, list(req.history), ""
 
         created = repo.create_session(mode=req.mode)
-        return created.id, list(req.history)
+        return created.id, list(req.history), ""
 
     def _select_model(
         self,
@@ -476,7 +487,7 @@ class SessionLoop:
     async def run(self, req: TaskRequest) -> AsyncIterator[StepEvent]:
         """Execute a chat or agentic turn and stream :class:`StepEvent` items."""
         task_id = uuid4().hex
-        session_id, history = self._ensure_session(req)
+        session_id, history, context_summary = self._ensure_session(req)
         repo = self._harness.session_repo
 
         has_file = req.file_path is not None
@@ -526,7 +537,11 @@ class SessionLoop:
         models_used: list[str] = [decision.model_id]
 
         if intent == "chat":
-            prompt_text = _format_prompt_with_context(req.prompt, history)
+            prompt_text = _format_prompt_with_context(
+                req.prompt,
+                history,
+                context_summary=context_summary,
+            )
             try:
                 final_output = await self._harness.run_agent_prompt(
                     model_id=decision.model_id,
@@ -574,6 +589,7 @@ class SessionLoop:
                 history,
                 file_path=req.file_path,
                 workspace_path=req.workspace_path,
+                context_summary=context_summary,
             )
 
             async def _execute_agent() -> str:

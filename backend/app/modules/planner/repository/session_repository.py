@@ -63,11 +63,20 @@ class SessionRepository:
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     mode TEXT NOT NULL,
+                    context_summary TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            if "context_summary" not in cols:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN context_summary TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
@@ -247,6 +256,57 @@ class SessionRepository:
                 """,
                 (new_title, now, session_id, _DEFAULT_TITLE),
             )
+
+    def get_context_summary(self, session_id: str) -> str:
+        """Return the rolling context summary stored for *session_id*."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT context_summary FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        return str(row["context_summary"]) if row and row["context_summary"] else ""
+
+    def update_context_summary(self, session_id: str, summary: str) -> None:
+        """Persist an updated rolling context summary for *session_id*."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET context_summary = ? WHERE id = ?",
+                (summary, session_id),
+            )
+
+
+def compact_history_summary(
+    messages: list[SessionMessageRecord],
+    keep_recent: int = 6,
+    max_chars: int = 1200,
+) -> str:
+    """Compact older turns into a concise rolling summary to keep prompt RAM small."""
+    if len(messages) <= keep_recent:
+        return ""
+
+    older = messages[:-keep_recent]
+    lines: list[str] = []
+    for msg in older:
+        snippet = " ".join(msg.content.split())
+        if len(snippet) > 140:
+            snippet = f"{snippet[:137]}..."
+        line = f"- {msg.role.capitalize()}: {snippet}"
+        if msg.role == "assistant" and msg.tool_calls:
+            tools = ", ".join(tc.tool_name for tc in msg.tool_calls[:4])
+            line = f"{line} [tools: {tools}]"
+        lines.append(line)
+
+    # Keep the newest compacted lines if the summary exceeds max_chars.
+    kept: list[str] = []
+    total = 0
+    for line in reversed(lines):
+        added = len(line) + (1 if kept else 0)
+        if total + added > max_chars:
+            break
+        kept.append(line)
+        total += added
+    kept.reverse()
+    return "\n".join(kept)
 
 
 @lru_cache(maxsize=1)
