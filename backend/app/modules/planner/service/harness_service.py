@@ -41,6 +41,7 @@ from app.modules.planner.service.workspace_tools import (
     read_file_tool,
     reset_active_session,
     reset_active_workspace,
+    run_workspace_command_tool,
     search_files_tool,
     search_session_history_tool,
     set_active_session,
@@ -105,10 +106,11 @@ _AGENT_SYSTEM_PROMPT = (
     "Execution workflow (Plan -> Build -> Verify):\n"
     "1. Plan: Inspect existing files, folders, or knowledge base docs before editing.\n"
     "2. Build: Make targeted, minimal edits with edit_file_tool or write_file_tool.\n"
-    "3. Verify: Re-read modified sections or run checks via sandbox_exec_tool to confirm "
-    "everything works, and report only directly observed results.\n"
-    "4. Be efficient: use search_files_tool before reading large files, avoid redundant "
-    "reads, and give your final answer promptly once you have enough evidence.\n\n"
+    "3. Verify: Re-read modified sections or run checks via run_workspace_command_tool / "
+    "sandbox_exec_tool to confirm everything works, and report only directly observed results.\n"
+    "4. Be efficient: use relative paths inside the active workspace, use search_files_tool "
+    "before reading large files, never include line numbers like '6: ' in edit_file_tool "
+    "target/replacement (or pass start_line/end_line), and synthesize promptly.\n\n"
     "Available local tools (use whichever are equipped for this mode):\n"
     "- rag_search_tool: Search the internal Knowledge Base, SOPs, and engineering manuals.\n"
     "- sandbox_exec_tool: Run and verify Python or bash code in the isolated "
@@ -122,7 +124,8 @@ _AGENT_SYSTEM_PROMPT = (
     "- read_file_tool: Read a local file with line numbers.\n"
     "- search_files_tool: Search for text across files in a local folder.\n"
     "- write_file_tool: Create or overwrite a file inside the workspace.\n"
-    "- edit_file_tool: Replace an exact text block in an existing file.\n"
+    "- edit_file_tool: Replace exact text or a start_line/end_line range in an existing file.\n"
+    "- run_workspace_command_tool: Run local build/test commands in the active workspace.\n"
     "- search_session_history_tool: Recall exact earlier messages or tool results "
     "from this session."
 )
@@ -231,6 +234,7 @@ _ALL_TOOLS: list[Callable[..., Any]] = [
     search_files_tool,
     write_file_tool,
     edit_file_tool,
+    run_workspace_command_tool,
     search_session_history_tool,
 ]
 
@@ -390,8 +394,10 @@ def _format_prompt_with_context(
     if workspace_path:
         parts.append(
             f"Active workspace folder: {workspace_path}\n"
-            "Use list_directory_tool, read_file_tool, search_files_tool, write_file_tool, "
-            "and edit_file_tool to inspect and work on files in this folder."
+            "Focus on this folder using relative paths (e.g. 'src/...') with "
+            "list_directory_tool, read_file_tool, search_files_tool, write_file_tool, "
+            "edit_file_tool, and run_workspace_command_tool. Explicit absolute paths outside "
+            "this folder are also accessible if needed."
         )
 
     if file_path:

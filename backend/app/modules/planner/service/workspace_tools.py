@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -61,7 +63,7 @@ def reset_active_session(
 
 
 def _resolve_path(raw_path: str) -> Path:
-    """Resolve *raw_path* against the active workspace root, enforcing containment when set."""
+    """Resolve relative paths inside active workspace while allowing explicit absolutes."""
     cleaned = (raw_path or ".").strip()
     workspace_root = _ACTIVE_WORKSPACE.get()
     candidate = Path(cleaned).expanduser()
@@ -73,14 +75,13 @@ def _resolve_path(raw_path: str) -> Path:
                 "or an absolute path."
             )
         resolved = (workspace_root / candidate).resolve()
-    else:
-        resolved = candidate.resolve()
+        if not resolved.is_relative_to(workspace_root):
+            raise ValueError(
+                f"Access denied: '{resolved}' is outside the active workspace '{workspace_root}'."
+            )
+        return resolved
 
-    if workspace_root is not None and not resolved.is_relative_to(workspace_root):
-        raise ValueError(
-            f"Access denied: '{resolved}' is outside the active workspace '{workspace_root}'."
-        )
-    return resolved
+    return candidate.resolve()
 
 
 async def list_directory_tool(
@@ -248,28 +249,114 @@ async def write_file_tool(
     }
 
 
+_LINE_PREFIX_RE = re.compile(r"^\d+:\s?")
+
+
+def _strip_line_prefixes(text: str) -> str:
+    """Strip ``'<line>: '`` prefixes if copied from ``read_file_tool`` output."""
+    lines = text.splitlines(keepends=True)
+    non_empty = [line for line in lines if line.strip()]
+    if non_empty and all(_LINE_PREFIX_RE.match(line) for line in non_empty):
+        return "".join(_LINE_PREFIX_RE.sub("", line, count=1) for line in lines)
+    return text
+
+
 async def edit_file_tool(
     file_path: str,
-    target: str,
-    replacement: str,
+    target: str = "",
+    replacement: str = "",
+    start_line: int | None = None,
+    end_line: int | None = None,
 ) -> dict[str, Any]:
-    """Replace an exact text block in an existing local file."""
+    """Replace an exact text block or a 1-based line range in an existing local file."""
     path = _resolve_path(file_path)
     if not path.is_file():
         raise FileNotFoundError(f"File not found: {path}")
-    if not target:
-        raise ValueError("Target text must not be empty.")
 
     original = path.read_text(encoding="utf-8")
-    if target not in original:
-        raise ValueError(f"Target text not found in {path}")
+    clean_replacement = _strip_line_prefixes(replacement)
 
-    updated = original.replace(target, replacement, 1)
+    if start_line is not None and end_line is not None and not target.strip():
+        lines = original.splitlines(keepends=True)
+        if start_line < 1 or end_line < start_line or start_line > len(lines):
+            raise ValueError(
+                f"Invalid line range {start_line}-{end_line} for {path} ({len(lines)} lines)."
+            )
+        new_block = clean_replacement
+        if new_block and not new_block.endswith("\n") and end_line < len(lines):
+            new_block += "\n"
+        updated = "".join(lines[: start_line - 1]) + new_block + "".join(lines[end_line:])
+        path.write_text(updated, encoding="utf-8")
+        return {
+            "status": "edited",
+            "file_path": str(path),
+            "lines_replaced": f"{start_line}-{end_line}",
+        }
+
+    clean_target = _strip_line_prefixes(target)
+    if not clean_target:
+        raise ValueError("Target text or start_line/end_line must be provided.")
+
+    if clean_target in original:
+        updated = original.replace(clean_target, clean_replacement, 1)
+    else:
+        norm_original = original.replace("\r\n", "\n")
+        norm_target = clean_target.replace("\r\n", "\n")
+        if norm_target not in norm_original:
+            raise ValueError(
+                f"Target text not found in {path}. "
+                "Do not include line-number prefixes, or pass start_line/end_line instead."
+            )
+        updated = norm_original.replace(
+            norm_target, clean_replacement.replace("\r\n", "\n"), 1
+        )
+
     path.write_text(updated, encoding="utf-8")
     return {
         "status": "edited",
         "file_path": str(path),
         "occurrences_replaced": 1,
+    }
+
+
+async def run_workspace_command_tool(
+    command: str,
+    timeout_seconds: int = 30,
+) -> dict[str, Any]:
+    """Run a local verification/build command inside the active workspace folder."""
+    cleaned = command.strip()
+    if not cleaned:
+        raise ValueError("Command must not be empty.")
+
+    cwd = _ACTIVE_WORKSPACE.get() or Path.cwd()
+    timeout = max(1, min(timeout_seconds, 120))
+    proc = await asyncio.create_subprocess_shell(
+        cleaned,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return {
+            "status": "timeout",
+            "exit_code": -1,
+            "cwd": str(cwd),
+            "stdout": "",
+            "stderr": f"Command timed out after {timeout}s.",
+        }
+
+    stdout = stdout_b.decode("utf-8", errors="replace")[-4000:]
+    stderr = stderr_b.decode("utf-8", errors="replace")[-2000:]
+    return {
+        "status": "completed" if proc.returncode == 0 else "failed",
+        "exit_code": proc.returncode,
+        "cwd": str(cwd),
+        "stdout": stdout,
+        "stderr": stderr,
     }
 
 
