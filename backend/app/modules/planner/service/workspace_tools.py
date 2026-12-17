@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -330,17 +331,16 @@ async def run_workspace_command_tool(
 
     cwd = _ACTIVE_WORKSPACE.get() or Path.cwd()
     timeout = max(1, min(timeout_seconds, 120))
-    proc = await asyncio.create_subprocess_shell(
-        cleaned,
-        cwd=str(cwd),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except TimeoutError:
-        proc.kill()
-        await proc.wait()
+        completed = await asyncio.to_thread(
+            subprocess.run,
+            cleaned,
+            shell=True,
+            cwd=str(cwd),
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
         return {
             "status": "timeout",
             "exit_code": -1,
@@ -349,11 +349,11 @@ async def run_workspace_command_tool(
             "stderr": f"Command timed out after {timeout}s.",
         }
 
-    stdout = stdout_b.decode("utf-8", errors="replace")[-4000:]
-    stderr = stderr_b.decode("utf-8", errors="replace")[-2000:]
+    stdout = (completed.stdout or b"").decode("utf-8", errors="replace")[-4000:]
+    stderr = (completed.stderr or b"").decode("utf-8", errors="replace")[-2000:]
     return {
-        "status": "completed" if proc.returncode == 0 else "failed",
-        "exit_code": proc.returncode,
+        "status": "completed" if completed.returncode == 0 else "failed",
+        "exit_code": completed.returncode,
         "cwd": str(cwd),
         "stdout": stdout,
         "stderr": stderr,
