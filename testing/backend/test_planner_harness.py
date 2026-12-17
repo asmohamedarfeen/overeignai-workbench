@@ -364,6 +364,30 @@ def test_classifier_routes_session_recall_to_agent() -> None:
     assert intent == "agent"
 
 
+def test_session_loop_switches_models_by_task() -> None:
+    """SessionLoop routes chat->4b, tool-free coding->coder:7b, and coding/research agent->9b."""
+    harness = WorkbenchHarness()
+    loop = harness._session_loop
+
+    chat_decision = loop._select_model("hello there", "chat", "routing", has_file=False)
+    assert chat_decision.model_id == "qwen3.5:4b"
+
+    coder_chat_decision = loop._select_model(
+        "Write a Python FastAPI endpoint", "chat", "routing", has_file=False
+    )
+    assert coder_chat_decision.model_id == "qwen2.5-coder:7b"
+
+    coding_agent_decision = loop._select_model(
+        "Refactor this Python file in workspace", "agent", "coding", has_file=False
+    )
+    assert coding_agent_decision.model_id == "qwen3.5:9b"
+
+    research_agent_decision = loop._select_model(
+        "Research and analyze the codebase architecture", "agent", "routing", has_file=False
+    )
+    assert research_agent_decision.model_id == "qwen3.5:9b"
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_workbench_harness_live_ollama_qwen3() -> None:

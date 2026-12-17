@@ -591,6 +591,9 @@ class SessionLoop:
 
         router = get_router_service()
         if intent == "chat":
+            detected_type, _ = router.classify_task(RouteRequest(prompt=prompt))
+            if detected_type == "coding":
+                return router.select_model(RouteRequest(prompt=prompt, task_hint="coding"))
             return router.select_model(RouteRequest(prompt=prompt, task_hint="routing"))
 
         hint: TaskType | None = None
@@ -605,13 +608,24 @@ class SessionLoop:
         )
         if task_type in valid_task_types:
             hint = cast(TaskType, task_type)
+
+        normalized = prompt.lower()
+        deep_research_kws = ("research", "investigate", "deep dive", "audit", "review", "analyze")
+        if hint in (None, "routing", "summarization") and any(
+            kw in normalized for kw in deep_research_kws
+        ):
+            hint = "planning"
+
         decision = router.select_model(
             RouteRequest(prompt=prompt, task_hint=hint, has_image=has_file)
         )
-        # Non-chat specialized models (paddleocr, nomic-embed-text) cannot serve LLM chat turns,
-        # and qwen2.5-coder:7b emits raw JSON text when multi-tool schemas are attached in Ollama;
-        # use the resident Qwen3.5 model which supports native tool calling and stays in VRAM.
-        if decision.model_id in ("paddleocr", "nomic-embed-text", "qwen2.5-coder:7b"):
+        # qwen2.5-coder:7b emits raw JSON text when multi-tool schemas are attached in Ollama;
+        # promote tool-equipped coding tasks to qwen3.5:9b (with qwen3.5:4b automatic fallback).
+        if decision.model_id == "qwen2.5-coder:7b":
+            return router.select_model(RouteRequest(prompt=prompt, task_hint="planning"))
+        # Non-chat specialized models (paddleocr, nomic-embed-text) cannot serve LLM chat turns;
+        # use the resident Qwen3.5 model while keeping OCR/embedding tools available.
+        if decision.model_id in ("paddleocr", "nomic-embed-text"):
             return router.select_model(RouteRequest(prompt=prompt, task_hint="routing"))
         return decision
 
