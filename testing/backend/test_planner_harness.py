@@ -365,7 +365,7 @@ def test_classifier_routes_session_recall_to_agent() -> None:
 
 
 def test_session_loop_switches_models_by_task() -> None:
-    """SessionLoop routes chat->4b, tool-free coding->coder:7b, and coding/research agent->9b."""
+    """SessionLoop keeps fast chat on 4b and promotes coding/research/planning agent runs to 9b."""
     harness = WorkbenchHarness()
     loop = harness._session_loop
 
@@ -375,7 +375,7 @@ def test_session_loop_switches_models_by_task() -> None:
     coder_chat_decision = loop._select_model(
         "Write a Python FastAPI endpoint", "chat", "routing", has_file=False
     )
-    assert coder_chat_decision.model_id == "qwen2.5-coder:7b"
+    assert coder_chat_decision.model_id == "qwen3.5:4b"
 
     coding_agent_decision = loop._select_model(
         "Refactor this Python file in workspace", "agent", "coding", has_file=False

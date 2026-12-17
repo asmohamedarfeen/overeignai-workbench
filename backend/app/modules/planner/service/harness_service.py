@@ -591,9 +591,7 @@ class SessionLoop:
 
         router = get_router_service()
         if intent == "chat":
-            detected_type, _ = router.classify_task(RouteRequest(prompt=prompt))
-            if detected_type == "coding":
-                return router.select_model(RouteRequest(prompt=prompt, task_hint="coding"))
+            # Keep fast chat on resident qwen3.5:4b to avoid double VRAM swaps on 8 GB GPUs.
             return router.select_model(RouteRequest(prompt=prompt, task_hint="routing"))
 
         hint: TaskType | None = None
