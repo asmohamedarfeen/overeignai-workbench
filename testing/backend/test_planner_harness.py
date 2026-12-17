@@ -309,6 +309,47 @@ def test_compact_in_turn_history_bounds_context() -> None:
     assert "[compacted]" in str(compacted[2].parts[0].content)
 
 
+@pytest.mark.asyncio
+async def test_request_limit_exceeded_synthesizes_cleanly(tmp_path: Path) -> None:
+    """When UsageLimitExceeded hits mid-run, SessionLoop synthesizes from gathered progress."""
+    from pydantic_ai.exceptions import UsageLimitExceeded
+
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
+    seen_tools_len: list[int] = []
+
+    async def _fake_run(
+        model_id: str,
+        prompt: str,
+        tools: list[object] | None = None,
+        system_prompt: str | None = None,
+        thinking: bool = False,
+        max_steps: int = 6,
+    ) -> str:
+        seen_tools_len.append(len(tools or []))
+        if tools:
+            list_tool = next(t for t in tools if t.__name__ == "list_directory_tool")
+            await list_tool(folder_path=".")
+            raise UsageLimitExceeded("The next request would exceed the request_limit of 64.")
+        assert "Tool findings gathered so far" in prompt
+        return "Synthesized answer from gathered workspace files."
+
+    with patch.object(harness, "run_agent_prompt", side_effect=_fake_run):
+        result = await harness.run_task(
+            TaskRequest(
+                prompt="Inspect all files in workspace",
+                mode="auto",
+                workspace_path=str(tmp_path),
+            )
+        )
+
+    assert result.status == "completed"
+    assert seen_tools_len[0] > 0
+    assert seen_tools_len[1] == 0
+    assert len(result.tool_calls) == 1
+    assert result.final_output == "Synthesized answer from gathered workspace files."
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_workbench_harness_live_ollama_qwen3() -> None:

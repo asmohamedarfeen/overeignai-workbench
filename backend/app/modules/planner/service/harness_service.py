@@ -57,11 +57,13 @@ from app.modules.vision_ocr.service.vision_service import get_vision_service
 try:
     from pydantic_ai import Agent
     from pydantic_ai.capabilities import ProcessHistory as _ProcessHistory
+    from pydantic_ai.exceptions import UsageLimitExceeded as _UsageLimitExceeded
     from pydantic_ai.messages import ModelRequest as _ModelRequest, ToolReturnPart as _ToolReturnPart
     from pydantic_ai.usage import UsageLimits as _UsageLimits
 except ImportError:  # pragma: no cover - optional in minimal test environments
     Agent = None  # type: ignore[assignment,misc]
     _ProcessHistory = None  # type: ignore[assignment,misc]
+    _UsageLimitExceeded = None  # type: ignore[assignment,misc]
     _ModelRequest = None  # type: ignore[assignment,misc]
     _ToolReturnPart = None  # type: ignore[assignment,misc]
     _UsageLimits = None  # type: ignore[assignment,misc]
@@ -102,7 +104,9 @@ _AGENT_SYSTEM_PROMPT = (
     "1. Plan: Inspect existing files, folders, or knowledge base docs before editing.\n"
     "2. Build: Make targeted, minimal edits with edit_file_tool or write_file_tool.\n"
     "3. Verify: Re-read modified sections or run checks via sandbox_exec_tool to confirm "
-    "everything works, and report only directly observed results.\n\n"
+    "everything works, and report only directly observed results.\n"
+    "4. Be efficient: use search_files_tool before reading large files, avoid redundant "
+    "reads, and give your final answer promptly once you have enough evidence.\n\n"
     "Available local tools (use whichever are equipped for this mode):\n"
     "- rag_search_tool: Search the internal Knowledge Base, SOPs, and engineering manuals.\n"
     "- sandbox_exec_tool: Run and verify Python or bash code in the isolated "
@@ -398,6 +402,7 @@ class _ToolCallTracker:
         self.records: list[ToolCallRecord] = []
         self._last_signature: tuple[str, str] | None = None
         self._repeat_count = 0
+        self._seen_counts: dict[tuple[str, str], int] = {}
 
     def wrap(self, fn: Callable[..., Any]) -> Callable[..., Any]:
         """Wrap an async tool function to stream events and guard against doom loops."""
@@ -416,6 +421,8 @@ class _ToolCallTracker:
             else:
                 self._last_signature = signature
                 self._repeat_count = 1
+            seen_count = self._seen_counts.get(signature, 0) + 1
+            self._seen_counts[signature] = seen_count
 
             await self._queue.put(
                 StepEvent(
@@ -430,10 +437,10 @@ class _ToolCallTracker:
                 )
             )
 
-            if self._repeat_count > _MAX_IDENTICAL_TOOL_CALLS:
+            if self._repeat_count > _MAX_IDENTICAL_TOOL_CALLS or seen_count > _MAX_IDENTICAL_TOOL_CALLS:
                 summary = (
-                    f"Doom-loop guard: '{fn.__name__}' called more than "
-                    f"{_MAX_IDENTICAL_TOOL_CALLS} consecutive times with identical arguments."
+                    f"Doom-loop guard: '{fn.__name__}' already called "
+                    f"{seen_count} times with identical arguments."
                 )
                 record = ToolCallRecord(
                     call_id=call_id,
@@ -493,6 +500,14 @@ class _ToolCallTracker:
                     },
                 )
             )
+            if len(self.records) >= 30 and isinstance(result, dict):
+                return {
+                    **result,
+                    "_budget_note": (
+                        f"{len(self.records)} tool calls executed. "
+                        "Synthesize your final response now unless strictly blocked."
+                    ),
+                }
             return result
 
         return _wrapped
@@ -682,6 +697,28 @@ class SessionLoop:
                 context_summary=context_summary,
             )
 
+            async def _synthesize_from_progress(target_model: str) -> str:
+                progress_lines = [
+                    f"- {tc.tool_name} ({tc.status}): {tc.output_summary}"
+                    for tc in tracker.records[-25:]
+                ]
+                progress_block = "\n".join(progress_lines) or "(no tool calls recorded)"
+                synthesis_prompt = (
+                    f"Original user request:\n{req.prompt}\n\n"
+                    f"Tool findings gathered so far ({len(tracker.records)} total calls):\n"
+                    f"{progress_block}\n\n"
+                    "The step budget for tool exploration was reached. "
+                    "Provide the clearest, most complete final answer possible from the findings "
+                    "above, and note any remaining unchecked items if relevant."
+                )
+                return await self._harness.run_agent_prompt(
+                    model_id=target_model,
+                    prompt=synthesis_prompt,
+                    tools=[],
+                    system_prompt=_CHAT_SYSTEM_PROMPT,
+                    thinking=req.thinking,
+                )
+
             async def _execute_agent() -> str:
                 ws_token = set_active_workspace(req.workspace_path)
                 try:
@@ -697,6 +734,16 @@ class SessionLoop:
                     except ValueError:
                         raise
                     except Exception as exc:
+                        is_limit_err = (
+                            _UsageLimitExceeded is not None
+                            and isinstance(exc, _UsageLimitExceeded)
+                        ) or "request_limit" in str(exc)
+                        if is_limit_err:
+                            _logger.warning(
+                                f"Agent task {task_id} hit step limit after "
+                                f"{len(tracker.records)} tool calls; synthesizing final response"
+                            )
+                            return await _synthesize_from_progress(decision.model_id)
                         if decision.model_id == "qwen3.5:4b":
                             raise
                         _logger.warning(
@@ -715,14 +762,23 @@ class SessionLoop:
                                 f"Completed steps before model switch (do not redo completed work):\n"
                                 f"{progress}"
                             )
-                        return await self._harness.run_agent_prompt(
-                            model_id="qwen3.5:4b",
-                            prompt=fallback_prompt,
-                            tools=wrapped_tools,
-                            system_prompt=system_prompt,
-                            thinking=req.thinking,
-                            max_steps=req.max_steps,
-                        )
+                        try:
+                            return await self._harness.run_agent_prompt(
+                                model_id="qwen3.5:4b",
+                                prompt=fallback_prompt,
+                                tools=wrapped_tools,
+                                system_prompt=system_prompt,
+                                thinking=req.thinking,
+                                max_steps=req.max_steps,
+                            )
+                        except Exception as fb_exc:
+                            is_fb_limit = (
+                                _UsageLimitExceeded is not None
+                                and isinstance(fb_exc, _UsageLimitExceeded)
+                            ) or "request_limit" in str(fb_exc)
+                            if is_fb_limit:
+                                return await _synthesize_from_progress("qwen3.5:4b")
+                            raise
                 finally:
                     reset_active_workspace(ws_token)
                     await event_queue.put(None)
@@ -859,7 +915,7 @@ class WorkbenchHarness:
         )
         run_kwargs: dict[str, Any] = {}
         if _UsageLimits is not None and tools:
-            run_kwargs["usage_limits"] = _UsageLimits(request_limit=max(max_steps * 6, 40))
+            run_kwargs["usage_limits"] = _UsageLimits(request_limit=max(max_steps * 8, 64))
         result = await agent.run(prompt, **run_kwargs)
         output = getattr(result, "output", None)
         if output is None:
