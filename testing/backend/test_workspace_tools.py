@@ -6,12 +6,16 @@ from pathlib import Path
 
 import pytest
 
+from app.modules.planner.repository.session_repository import SessionRepository
 from app.modules.planner.service.workspace_tools import (
     edit_file_tool,
     list_directory_tool,
     read_file_tool,
+    reset_active_session,
     reset_active_workspace,
     search_files_tool,
+    search_session_history_tool,
+    set_active_session,
     set_active_workspace,
     write_file_tool,
 )
@@ -47,3 +51,27 @@ async def test_workspace_tools_crud_and_containment(tmp_path: Path) -> None:
             await read_file_tool("../outside.txt")
     finally:
         reset_active_workspace(token)
+
+
+@pytest.mark.asyncio
+async def test_search_session_history_tool_and_like_escaping(tmp_path: Path) -> None:
+    """search_session_history_tool recalls exact SQLite messages and escapes SQLite wildcards."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    session = repo.create_session(title="History Test", mode="auto")
+    repo.append_message(session.id, "user", "Set target metric to 100% and var_name=foo_bar.")
+    repo.append_message(session.id, "assistant", "Configured foo_bar=100% successfully.")
+    repo.append_message(session.id, "user", "Unrelated message with 1000 items.")
+
+    tokens = set_active_session(session.id, repo)
+    try:
+        exact_pct = await search_session_history_tool("100%")
+        assert exact_pct["count"] == 2
+        assert all("100%" in m["content_snippet"] for m in exact_pct["matches"])
+
+        exact_under = await search_session_history_tool("foo_bar")
+        assert exact_under["count"] == 2
+
+        with pytest.raises(ValueError, match="must not be empty"):
+            await search_session_history_tool("   ")
+    finally:
+        reset_active_session(tokens)

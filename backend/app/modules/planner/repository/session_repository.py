@@ -274,6 +274,56 @@ class SessionRepository:
                 (summary, session_id),
             )
 
+    def search_messages(
+        self,
+        session_id: str,
+        query: str,
+        limit: int = 8,
+    ) -> list[SessionMessageRecord]:
+        """Search persisted messages and tool summaries for *session_id*."""
+        cleaned = query.strip()
+        if not cleaned:
+            raise ValueError("Search query must not be empty.")
+
+        escaped = (
+            cleaned.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
+        safe_limit = max(1, min(limit, 20))
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, role, content, model_id, intent, tool_calls_json, created_at
+                FROM messages
+                WHERE session_id = ?
+                  AND (content LIKE ? ESCAPE '\\' OR tool_calls_json LIKE ? ESCAPE '\\')
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (session_id, pattern, pattern, safe_limit),
+            ).fetchall()
+
+        results: list[SessionMessageRecord] = []
+        for msg in rows:
+            raw_tools = json.loads(msg["tool_calls_json"] or "[]")
+            parsed_tools = [ToolCallRecord.model_validate(item) for item in raw_tools]
+            results.append(
+                SessionMessageRecord(
+                    id=msg["id"],
+                    session_id=msg["session_id"],
+                    role=cast(Literal["user", "assistant"], msg["role"]),
+                    content=msg["content"],
+                    model_id=msg["model_id"],
+                    intent=cast(IntentKind | None, msg["intent"]),
+                    tool_calls=parsed_tools,
+                    created_at=msg["created_at"],
+                )
+            )
+        return results
+
 
 def compact_history_summary(
     messages: list[SessionMessageRecord],

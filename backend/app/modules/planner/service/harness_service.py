@@ -39,8 +39,11 @@ from app.modules.planner.service.workspace_tools import (
     edit_file_tool,
     list_directory_tool,
     read_file_tool,
+    reset_active_session,
     reset_active_workspace,
     search_files_tool,
+    search_session_history_tool,
+    set_active_session,
     set_active_workspace,
     write_file_tool,
 )
@@ -58,7 +61,8 @@ try:
     from pydantic_ai import Agent
     from pydantic_ai.capabilities import ProcessHistory as _ProcessHistory
     from pydantic_ai.exceptions import UsageLimitExceeded as _UsageLimitExceeded
-    from pydantic_ai.messages import ModelRequest as _ModelRequest, ToolReturnPart as _ToolReturnPart
+    from pydantic_ai.messages import ModelRequest as _ModelRequest
+    from pydantic_ai.messages import ToolReturnPart as _ToolReturnPart
     from pydantic_ai.usage import UsageLimits as _UsageLimits
 except ImportError:  # pragma: no cover - optional in minimal test environments
     Agent = None  # type: ignore[assignment,misc]
@@ -69,10 +73,8 @@ except ImportError:  # pragma: no cover - optional in minimal test environments
     _UsageLimits = None  # type: ignore[assignment,misc]
 
 try:
-    from pydantic_ai.models.openai import (
-        OpenAIChatModel as _OpenAIModel,
-        OpenAIChatModelSettings as _OpenAIChatModelSettings,
-    )
+    from pydantic_ai.models.openai import OpenAIChatModel as _OpenAIModel
+    from pydantic_ai.models.openai import OpenAIChatModelSettings as _OpenAIChatModelSettings
 except ImportError:
     _OpenAIChatModelSettings = None  # type: ignore[assignment,misc]
     try:
@@ -120,14 +122,16 @@ _AGENT_SYSTEM_PROMPT = (
     "- read_file_tool: Read a local file with line numbers.\n"
     "- search_files_tool: Search for text across files in a local folder.\n"
     "- write_file_tool: Create or overwrite a file inside the workspace.\n"
-    "- edit_file_tool: Replace an exact text block in an existing file."
+    "- edit_file_tool: Replace an exact text block in an existing file.\n"
+    "- search_session_history_tool: Recall exact earlier messages or tool results "
+    "from this session."
 )
 
 _PLAN_SYSTEM_PROMPT = (
     "You are SovereignAI Workbench in read-only planning mode. "
-    "Analyze the problem, inspect relevant knowledge base docs or attached files using "
-    "read-only tools, and produce a clear, actionable implementation plan without modifying "
-    "state or executing code."
+    "Analyze the problem, inspect relevant knowledge base docs, workspace files, or earlier "
+    "session history (search_session_history_tool) using read-only tools, and produce a clear, "
+    "actionable implementation plan without modifying state or executing code."
 )
 
 _MAX_IDENTICAL_TOOL_CALLS = 3
@@ -212,6 +216,7 @@ _READ_ONLY_TOOLS: list[Callable[..., Any]] = [
     list_directory_tool,
     read_file_tool,
     search_files_tool,
+    search_session_history_tool,
 ]
 
 _ALL_TOOLS: list[Callable[..., Any]] = [
@@ -226,6 +231,7 @@ _ALL_TOOLS: list[Callable[..., Any]] = [
     search_files_tool,
     write_file_tool,
     edit_file_tool,
+    search_session_history_tool,
 ]
 
 
@@ -257,7 +263,11 @@ def _compact_in_turn_history(messages: list[Any], max_total_chars: int = 9_000) 
     tail = list(messages[-2:])
 
     for msg in middle:
-        if _ModelRequest is not None and _ToolReturnPart is not None and isinstance(msg, _ModelRequest):
+        if (
+            _ModelRequest is not None
+            and _ToolReturnPart is not None
+            and isinstance(msg, _ModelRequest)
+        ):
             new_parts = []
             changed = False
             for part in msg.parts:
@@ -280,7 +290,10 @@ def _compact_in_turn_history(messages: list[Any], max_total_chars: int = 9_000) 
     compacted.extend(tail)
 
     # Drop oldest middle response+request pairs if total size still risks overflowing n_ctx.
-    while len(compacted) > 3 and sum(_estimate_message_chars(m) for m in compacted) > max_total_chars:
+    while (
+        len(compacted) > 3
+        and sum(_estimate_message_chars(m) for m in compacted) > max_total_chars
+    ):
         if len(compacted) >= 5:
             del compacted[1:3]
         else:
@@ -290,7 +303,11 @@ def _compact_in_turn_history(messages: list[Any], max_total_chars: int = 9_000) 
     if sum(_estimate_message_chars(m) for m in compacted) > max_total_chars:
         for idx in range(1, len(compacted)):
             msg = compacted[idx]
-            if _ModelRequest is not None and _ToolReturnPart is not None and isinstance(msg, _ModelRequest):
+            if (
+                _ModelRequest is not None
+                and _ToolReturnPart is not None
+                and isinstance(msg, _ModelRequest)
+            ):
                 tool_returns = [p for p in msg.parts if isinstance(p, _ToolReturnPart)]
                 per_part_cap = max(800, 6_000 // max(1, len(tool_returns)))
                 new_parts = []
@@ -437,7 +454,10 @@ class _ToolCallTracker:
                 )
             )
 
-            if self._repeat_count > _MAX_IDENTICAL_TOOL_CALLS or seen_count > _MAX_IDENTICAL_TOOL_CALLS:
+            if (
+                self._repeat_count > _MAX_IDENTICAL_TOOL_CALLS
+                or seen_count > _MAX_IDENTICAL_TOOL_CALLS
+            ):
                 summary = (
                     f"Doom-loop guard: '{fn.__name__}' already called "
                     f"{seen_count} times with identical arguments."
@@ -721,6 +741,7 @@ class SessionLoop:
 
             async def _execute_agent() -> str:
                 ws_token = set_active_workspace(req.workspace_path)
+                sess_tokens = set_active_session(session_id, repo)
                 try:
                     try:
                         return await self._harness.run_agent_prompt(
@@ -759,7 +780,8 @@ class SessionLoop:
                             )
                             fallback_prompt = (
                                 f"{prompt_text}\n\n"
-                                f"Completed steps before model switch (do not redo completed work):\n"
+                                "Completed steps before model switch "
+                                "(do not redo completed work):\n"
                                 f"{progress}"
                             )
                         try:
@@ -780,6 +802,7 @@ class SessionLoop:
                                 return await _synthesize_from_progress("qwen3.5:4b")
                             raise
                 finally:
+                    reset_active_session(sess_tokens)
                     reset_active_workspace(ws_token)
                     await event_queue.put(None)
 

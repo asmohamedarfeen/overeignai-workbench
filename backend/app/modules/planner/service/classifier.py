@@ -141,6 +141,12 @@ _AGENT_KEYWORDS: tuple[str, ...] = (
     "edit file",
     "write file",
     "create file",
+    # Session memory / recall
+    "earlier conversation",
+    "session history",
+    "previous turn",
+    "remember",
+    "what did i",
 )
 
 _FILE_PATH_PATTERN = re.compile(

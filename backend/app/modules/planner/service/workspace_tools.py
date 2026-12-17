@@ -11,6 +11,14 @@ _ACTIVE_WORKSPACE: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
     "active_workspace",
     default=None,
 )
+_ACTIVE_SESSION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "active_session_id",
+    default=None,
+)
+_ACTIVE_SESSION_REPO: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "active_session_repo",
+    default=None,
+)
 
 _IGNORED_DIRS: frozenset[str] = frozenset(
     {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", "dist", "build"}
@@ -32,6 +40,26 @@ def reset_active_workspace(token: contextvars.Token[Path | None]) -> None:
     _ACTIVE_WORKSPACE.reset(token)
 
 
+def set_active_session(
+    session_id: str | None,
+    session_repo: Any | None = None,
+) -> tuple[contextvars.Token[str | None], contextvars.Token[Any | None]]:
+    """Bind the active session ID and repository for the current async task."""
+    return (
+        _ACTIVE_SESSION_ID.set(session_id),
+        _ACTIVE_SESSION_REPO.set(session_repo),
+    )
+
+
+def reset_active_session(
+    tokens: tuple[contextvars.Token[str | None], contextvars.Token[Any | None]],
+) -> None:
+    """Restore the previous active session context."""
+    sid_token, repo_token = tokens
+    _ACTIVE_SESSION_ID.reset(sid_token)
+    _ACTIVE_SESSION_REPO.reset(repo_token)
+
+
 def _resolve_path(raw_path: str) -> Path:
     """Resolve *raw_path* against the active workspace root, enforcing containment when set."""
     cleaned = (raw_path or ".").strip()
@@ -41,7 +69,8 @@ def _resolve_path(raw_path: str) -> Path:
     if not candidate.is_absolute():
         if workspace_root is None:
             raise ValueError(
-                f"Relative path '{cleaned}' requires an active workspace folder or an absolute path."
+                f"Relative path '{cleaned}' requires an active workspace folder "
+                "or an absolute path."
             )
         resolved = (workspace_root / candidate).resolve()
     else:
@@ -241,4 +270,50 @@ async def edit_file_tool(
         "status": "edited",
         "file_path": str(path),
         "occurrences_replaced": 1,
+    }
+
+
+async def search_session_history_tool(
+    query: str,
+    limit: int = 6,
+) -> dict[str, Any]:
+    """Search earlier messages and tool outputs in the current session SQLite history."""
+    cleaned = query.strip()
+    if not cleaned:
+        raise ValueError("Search query must not be empty.")
+
+    session_id = _ACTIVE_SESSION_ID.get()
+    if not session_id:
+        raise ValueError("No active session is bound for history search.")
+
+    repo = _ACTIVE_SESSION_REPO.get()
+    if repo is None:
+        from app.modules.planner.repository.session_repository import get_session_repository
+
+        repo = get_session_repository()
+
+    matches = repo.search_messages(session_id=session_id, query=cleaned, limit=limit)
+    formatted_matches: list[dict[str, Any]] = []
+    for msg in matches:
+        content_text = " ".join(msg.content.split())
+        if len(content_text) > 300:
+            content_text = f"{content_text[:297]}..."
+        tool_notes = [
+            f"{tc.tool_name}({tc.status}): {tc.output_summary[:140]}"
+            for tc in msg.tool_calls[:4]
+        ]
+        formatted_matches.append(
+            {
+                "role": msg.role,
+                "created_at": msg.created_at,
+                "content_snippet": content_text,
+                "tools": tool_notes,
+            }
+        )
+
+    return {
+        "session_id": session_id,
+        "query": cleaned,
+        "count": len(formatted_matches),
+        "matches": formatted_matches,
     }

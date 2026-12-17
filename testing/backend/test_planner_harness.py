@@ -285,7 +285,15 @@ def test_compact_in_turn_history_bounds_context() -> None:
     for idx in range(12):
         call_id = f"call_{idx}"
         messages.append(
-            ModelResponse(parts=[ToolCallPart(tool_name="read_file_tool", args={"file_path": f"f{idx}.py"}, tool_call_id=call_id)])
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file_tool",
+                        args={"file_path": f"f{idx}.py"},
+                        tool_call_id=call_id,
+                    )
+                ]
+            )
         )
         messages.append(
             ModelRequest(
@@ -348,6 +356,12 @@ async def test_request_limit_exceeded_synthesizes_cleanly(tmp_path: Path) -> Non
     assert seen_tools_len[1] == 0
     assert len(result.tool_calls) == 1
     assert result.final_output == "Synthesized answer from gathered workspace files."
+
+
+def test_classifier_routes_session_recall_to_agent() -> None:
+    """Session recall prompts route to agent mode so search_session_history_tool is equipped."""
+    intent, _ = classify_task("What did I tell you in our earlier conversation?", mode="auto")
+    assert intent == "agent"
 
 
 @pytest.mark.integration
