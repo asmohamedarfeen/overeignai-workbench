@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
-from backend.app.modules.documents.schemas.document_schema import (
+from app.modules.documents.schemas.document_schema import (
     DocumentFormat,
     DocumentSection,
     GenerateDocumentRequest,

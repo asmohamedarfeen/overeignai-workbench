@@ -30,6 +30,18 @@ class ModelInfo(BaseModel):
         default=False,
         description="Whether the model stays resident in unified memory.",
     )
+    supports_tools: bool = Field(
+        default=True,
+        description="Whether the model supports native tool/function calling.",
+    )
+    prompt_template: str | None = Field(
+        default=None,
+        description="Optional system prompt template identifier for the model.",
+    )
+    temperature: float | None = Field(
+        default=None,
+        description="Optional default sampling temperature for the model.",
+    )
 
 
 class RouteRequest(BaseModel):
@@ -55,3 +67,15 @@ class RouteDecision(BaseModel):
     rationale: str = Field(..., description="Human-readable explanation for the selection.")
     estimated_ram_gb: float = Field(..., ge=0.0, description="Estimated model RAM in GB.")
     num_ctx: int = Field(..., ge=1, description="Context window size in tokens.")
+    supports_tools: bool = Field(
+        default=True,
+        description="Whether the selected model supports native tool/function calling.",
+    )
+    prompt_template: str | None = Field(
+        default=None,
+        description="Optional system prompt template identifier for the selected model.",
+    )
+    temperature: float | None = Field(
+        default=None,
+        description="Optional default sampling temperature for the selected model.",
+    )

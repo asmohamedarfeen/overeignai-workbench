@@ -3,11 +3,11 @@
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import FileResponse
 
-from backend.app.modules.documents.schemas.document_schema import (
+from app.modules.documents.schemas.document_schema import (
     GenerateDocumentRequest,
     GenerateDocumentResponse,
 )
-from backend.app.modules.documents.service.document_service import get_document_service
+from app.modules.documents.service.document_service import get_document_service
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 

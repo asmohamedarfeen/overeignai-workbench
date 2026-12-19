@@ -3,6 +3,7 @@ import { streamTask } from "../services/workbenchService";
 import type {
   AgentMode,
   IntentKind,
+  ModelSwitchedEventData,
   StepEvent,
   TaskRequest,
   TaskResult,
@@ -20,6 +21,11 @@ export interface UseWorkbenchStreamState {
   activeModelId: string | null;
   activeIntent: IntentKind | null;
   activeMode: AgentMode | null;
+  activeRationale: string | null;
+  activeTaskType: string | null;
+  activeProfile: string | null;
+  modelsUsed: string[];
+  modelSwitches: ModelSwitchedEventData[];
 }
 
 const initialStreamState: UseWorkbenchStreamState = {
@@ -33,6 +39,11 @@ const initialStreamState: UseWorkbenchStreamState = {
   activeModelId: null,
   activeIntent: null,
   activeMode: null,
+  activeRationale: null,
+  activeTaskType: null,
+  activeProfile: null,
+  modelsUsed: [],
+  modelSwitches: [],
 };
 
 type StreamAction =
@@ -44,6 +55,18 @@ type StreamAction =
 
 function asString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function appendModelUsed(models: string[], modelId: string): string[] {
+  const trimmed = modelId.trim();
+  if (!trimmed || models[models.length - 1] === trimmed) {
+    return models;
+  }
+  return [...models, trimmed];
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -114,26 +137,70 @@ function streamReducer(
       let nextModelId = state.activeModelId;
       let nextIntent = state.activeIntent;
       let nextMode = state.activeMode;
+      let nextRationale = state.activeRationale;
+      let nextTaskType = state.activeTaskType;
+      let nextProfile = state.activeProfile;
+      let nextModelsUsed = state.modelsUsed;
+      let nextModelSwitches = state.modelSwitches;
       let nextStreaming = state.isStreaming;
 
       switch (ev.event) {
-        case "session_started":
+        case "session_started": {
           nextSessionId = asString(ev.data.session_id) ?? nextSessionId;
           nextTaskId = asString(ev.data.task_id) ?? nextTaskId;
           nextMode = asAgentMode(ev.data.mode) ?? nextMode;
           nextIntent = asIntentKind(ev.data.intent) ?? nextIntent;
-          nextModelId = asString(ev.data.model_id) ?? nextModelId;
+          nextRationale = asString(ev.data.rationale) ?? nextRationale;
+          nextTaskType = asString(ev.data.task_type) ?? nextTaskType;
+          nextProfile = asString(ev.data.profile) ?? nextProfile;
+          const startedModel = asString(ev.data.model_id);
+          if (startedModel) {
+            nextModelId = startedModel;
+            nextModelsUsed = appendModelUsed(nextModelsUsed, startedModel);
+          }
           break;
+        }
+        case "model_switched": {
+          const fromModel = asString(ev.data.from_model);
+          const toModel = asString(ev.data.to_model);
+          const reason = asString(ev.data.reason) ?? "";
+          const role = asString(ev.data.role);
+          if (fromModel && nextModelsUsed.length === 0) {
+            nextModelsUsed = appendModelUsed(nextModelsUsed, fromModel);
+          }
+          if (toModel) {
+            nextModelId = toModel;
+            nextModelsUsed = appendModelUsed(nextModelsUsed, toModel);
+          }
+          if (fromModel || toModel) {
+            nextModelSwitches = [
+              ...nextModelSwitches,
+              {
+                from_model: fromModel ?? nextModelId ?? "",
+                to_model: toModel ?? nextModelId ?? "",
+                reason,
+                ...(role ? { role } : {}),
+              },
+            ];
+          }
+          break;
+        }
         case "tool_call": {
           const callId = asString(ev.data.call_id);
           const toolName = asString(ev.data.tool_name);
           if (callId && toolName) {
+            const modelId = asString(ev.data.model_id);
+            const durationMs = asNumber(ev.data.duration_ms);
+            const phase = asString(ev.data.phase);
             nextToolCalls = upsertToolCall(nextToolCalls, {
               call_id: callId,
               tool_name: toolName,
               args: asRecord(ev.data.args),
               status: "running",
               output_summary: "",
+              ...(modelId !== null ? { model_id: modelId } : {}),
+              ...(durationMs !== null ? { duration_ms: durationMs } : {}),
+              ...(phase !== null ? { phase } : {}),
             });
           }
           break;
@@ -145,12 +212,18 @@ function streamReducer(
           const outputSummary = asString(ev.data.output_summary) ?? "";
           if (callId) {
             const existing = nextToolCalls.find((t) => t.call_id === callId);
+            const modelId = asString(ev.data.model_id) ?? existing?.model_id;
+            const durationMs = asNumber(ev.data.duration_ms) ?? existing?.duration_ms;
+            const phase = asString(ev.data.phase) ?? existing?.phase;
             nextToolCalls = upsertToolCall(nextToolCalls, {
               call_id: callId,
               tool_name: existing?.tool_name ?? toolName,
               args: existing?.args ?? {},
               status,
               output_summary: outputSummary,
+              ...(modelId !== undefined ? { model_id: modelId } : {}),
+              ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+              ...(phase !== undefined ? { phase } : {}),
             });
           }
           break;
@@ -164,7 +237,8 @@ function streamReducer(
             nextMode = ev.data.mode ?? nextMode;
             nextIntent = ev.data.intent ?? nextIntent;
             if (ev.data.models_used.length > 0) {
-              nextModelId = ev.data.models_used[0];
+              nextModelsUsed = ev.data.models_used;
+              nextModelId = ev.data.models_used[ev.data.models_used.length - 1];
             }
           }
           break;
@@ -188,6 +262,11 @@ function streamReducer(
         activeModelId: nextModelId,
         activeIntent: nextIntent,
         activeMode: nextMode,
+        activeRationale: nextRationale,
+        activeTaskType: nextTaskType,
+        activeProfile: nextProfile,
+        modelsUsed: nextModelsUsed,
+        modelSwitches: nextModelSwitches,
       };
     }
     case "COMPLETE":

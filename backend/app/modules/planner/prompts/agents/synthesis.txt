@@ -1,0 +1,19 @@
+Step budget reached — synthesize honestly from the evidence already gathered.
+
+Rules:
+- Do NOT claim you performed checks, edits, or tool calls that did not finish.
+- Do NOT invent missing file contents, APIs, line numbers, or test outcomes.
+- Ground every statement strictly in tool outputs already observed in this turn.
+- Cite exact file paths, line ranges, symbols, and source titles wherever available.
+- Be concise, actionable, and clear about what remains unchecked so the user can continue seamlessly.
+
+Use these exact Markdown headers:
+
+## Verified Findings
+Bullet list of facts directly confirmed from completed tool outputs, with exact citations.
+
+## Answer / Recommendations
+Best grounded answer, assessment, or next concrete action based strictly on the verified findings.
+
+## Remaining Unchecked Items
+Specific files, searches, edits, or verification steps not yet completed, plus the exact next step to finish them.

@@ -16,6 +16,10 @@ models:
     provider: "ollama"
     quantization: "Q4_K_M"
     ram_gb: 3.3
+    num_ctx: 8192
+    supports_tools: true
+    prompt_template: "qwen_fast"
+    temperature: 0.2
     resident: true
     capabilities:
       - routing
@@ -30,6 +34,9 @@ models:
     provider: "ollama"
     quantization: "F16"
     ram_gb: 0.3
+    num_ctx: 2048
+    supports_tools: false
+    prompt_template: null
     resident: true
     capabilities:
       - embeddings
@@ -40,6 +47,9 @@ models:
     provider: "local_paddle"
     quantization: "fp32"
     ram_gb: 0.4
+    num_ctx: 4096
+    supports_tools: false
+    prompt_template: null
     resident: true
     capabilities:
       - ocr
@@ -51,6 +61,10 @@ models:
     provider: "ollama"
     quantization: "Q4_K_M"
     ram_gb: 6.6
+    num_ctx: 12288
+    supports_tools: true
+    prompt_template: "qwen_orchestrator"
+    temperature: 0.2
     resident: false
     capabilities:
       - reasoning
@@ -64,10 +78,14 @@ models:
 
   - id: "qwen2.5-coder:7b"
     role: "coding_specialist"
-    description: "On-demand coding specialist for code generation, refactoring, and debugging (fits 8 GB VRAM)"
+    description: "On-demand tool-free coding specialist delegated by the orchestrator for code generation, refactoring, and debugging (fits 24 GB unified memory budget)"
     provider: "ollama"
     quantization: "Q4_K_M"
     ram_gb: 4.7
+    num_ctx: 8192
+    supports_tools: false
+    prompt_template: "qwen_coder"
+    temperature: 0.1
     resident: false
     capabilities:
       - coding

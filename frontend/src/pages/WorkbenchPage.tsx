@@ -7,6 +7,8 @@ import {
   type KeyboardEvent,
 } from "react";
 import {
+  AlertCircle,
+  ArrowRight,
   ArrowUp,
   ArrowUpRight,
   Bot,
@@ -94,6 +96,69 @@ function createMessageId(prefix: string): string {
     return `${prefix}-${crypto.randomUUID()}`;
   }
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function mergeModelChains(...lists: Array<string[] | undefined>): string[] {
+  const merged: string[] = [];
+  for (const list of lists) {
+    if (!list) continue;
+    for (const raw of list) {
+      const id = raw.trim();
+      if (!id || merged[merged.length - 1] === id) continue;
+      merged.push(id);
+    }
+  }
+  return merged;
+}
+
+function ModelChain({ models }: { models: string[] }) {
+  const chain = mergeModelChains(models);
+  if (chain.length === 0) {
+    return null;
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {chain.map((modelId, idx) => (
+        <span key={`${modelId}-${idx}`} className="inline-flex items-center gap-1.5">
+          {idx > 0 && (
+            <ArrowRight
+              aria-hidden="true"
+              className="h-3 w-3 shrink-0 text-slate-500"
+            />
+          )}
+          <ModelBadge modelId={modelId} />
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function getContextBadges(
+  profile?: string | null,
+  mode?: AgentMode | null,
+  intent?: string | null,
+  taskType?: string | null,
+): string[] {
+  const badges: string[] = [];
+  const pushUnique = (value: string | null | undefined) => {
+    const trimmed = value?.trim();
+    if (!trimmed) return;
+    if (badges.some((b) => b.toLowerCase() === trimmed.toLowerCase())) return;
+    badges.push(trimmed);
+  };
+
+  if (profile) {
+    pushUnique(profile);
+  } else if (mode && mode !== "auto") {
+    pushUnique(mode);
+  }
+  if (intent) {
+    pushUnique(intent);
+  }
+  if (taskType && badges.length === 0) {
+    pushUnique(taskType);
+  }
+  return badges;
 }
 
 function CodeBlock({ code, language }: { code: string; language?: string }) {
@@ -208,9 +273,7 @@ function CompletedToolActivityCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {models.map((modelId) => (
-            <ModelBadge key={modelId} modelId={modelId} />
-          ))}
+          <ModelChain models={models} />
           <span className="font-mono text-[11px] text-slate-400">
             {toolCalls.length} {toolCalls.length === 1 ? "call" : "calls"} ·{" "}
             {externalCalls ?? 0} external
@@ -246,6 +309,12 @@ export function WorkbenchPage() {
     error,
     sessionId,
     activeModelId,
+    activeIntent,
+    activeMode,
+    activeProfile,
+    activeTaskType,
+    activeRationale,
+    modelsUsed,
     startStream,
     cancelStream,
   } = useWorkbenchStream();
@@ -258,6 +327,7 @@ export function WorkbenchPage() {
   const [analyzingFile, setAnalyzingFile] = useState(false);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [showFolderInput, setShowFolderInput] = useState(false);
+  const [preStreamModels, setPreStreamModels] = useState<string[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -296,10 +366,14 @@ export function WorkbenchPage() {
     if (result) {
       updateLastAssistantMessage(targetThreadId, {
         content: result.final_output,
+        status: result.status,
         toolCalls: result.tool_calls,
-        modelsUsed: result.models_used,
+        modelsUsed: mergeModelChains(preStreamModels, result.models_used),
         intent: result.intent,
         mode: result.mode,
+        profile: activeProfile,
+        taskType: activeTaskType,
+        rationale: activeRationale,
         externalCalls: result.external_calls,
       });
       if (result.session_id) {
@@ -307,6 +381,7 @@ export function WorkbenchPage() {
       }
       if (!isStreaming) {
         streamingThreadRef.current = null;
+        setPreStreamModels([]);
         void refreshTelemetry();
       }
       return;
@@ -315,17 +390,40 @@ export function WorkbenchPage() {
     if (error && !isStreaming) {
       updateLastAssistantMessage(targetThreadId, {
         content: `Task failed: ${error}`,
+        status: "failed",
+        modelsUsed: mergeModelChains(preStreamModels, modelsUsed),
+        profile: activeProfile,
+        taskType: activeTaskType,
+        rationale: activeRationale,
+        ...(activeIntent ? { intent: activeIntent } : {}),
+        ...(activeMode ? { mode: activeMode } : {}),
       });
       streamingThreadRef.current = null;
+      setPreStreamModels([]);
       return;
     }
 
-    if (toolCalls.length > 0) {
-      updateLastAssistantMessage(targetThreadId, { toolCalls });
+    if (toolCalls.length > 0 || modelsUsed.length > 0) {
+      updateLastAssistantMessage(targetThreadId, {
+        ...(toolCalls.length > 0 ? { toolCalls } : {}),
+        modelsUsed: mergeModelChains(preStreamModels, modelsUsed),
+        ...(activeProfile ? { profile: activeProfile } : {}),
+        ...(activeTaskType ? { taskType: activeTaskType } : {}),
+        ...(activeRationale ? { rationale: activeRationale } : {}),
+        ...(activeIntent ? { intent: activeIntent } : {}),
+        ...(activeMode ? { mode: activeMode } : {}),
+      });
     }
   }, [
     result,
     toolCalls,
+    modelsUsed,
+    preStreamModels,
+    activeProfile,
+    activeTaskType,
+    activeRationale,
+    activeIntent,
+    activeMode,
     error,
     isStreaming,
     updateLastAssistantMessage,
@@ -360,6 +458,7 @@ export function WorkbenchPage() {
     setAttachmentError(null);
     let enrichedPrompt = trimmed || `Analyze attached file (${selectedFile?.name ?? "image"})`;
     const attachedName = selectedFile?.name;
+    const attachmentModels: string[] = [];
 
     if (selectedFile) {
       setAnalyzingFile(true);
@@ -367,12 +466,18 @@ export function WorkbenchPage() {
         if (visionMode === "ocr") {
           const ocrRes = await extractOcr(selectedFile);
           const extracted = ocrRes.text.trim() || "(No text detected)";
+          if (ocrRes.engine?.trim()) {
+            attachmentModels.push(ocrRes.engine.trim());
+          }
           enrichedPrompt = `${enrichedPrompt}\n\n[Attached OCR Context: ${selectedFile.name}]\n${extracted}`;
         } else {
           const visionRes = await analyzeVision(
             selectedFile,
             trimmed || "Analyze this image and extract key information.",
           );
+          if (visionRes.model?.trim()) {
+            attachmentModels.push(visionRes.model.trim());
+          }
           enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
         }
       } catch (err) {
@@ -407,7 +512,7 @@ export function WorkbenchPage() {
       createdAt: now,
       mode: agentMode,
       toolCalls: [],
-      modelsUsed: [],
+      modelsUsed: attachmentModels,
     };
 
     appendMessage(activeThread.id, userMsg);
@@ -415,13 +520,13 @@ export function WorkbenchPage() {
     setPrompt("");
     clearAttachment();
 
+    setPreStreamModels(attachmentModels);
     streamingThreadRef.current = activeThread.id;
     await startStream({
       prompt: enrichedPrompt,
       session_id: activeThread.sessionId ?? null,
       mode: agentMode,
       workspace_path: workspacePath.trim() || null,
-      max_steps: 8,
       thinking: thinkingEnabled,
       history,
     });
@@ -503,19 +608,69 @@ export function WorkbenchPage() {
               }
 
               const blocks = msg.content ? parseMessageBlocks(msg.content) : [];
-              const displayModelId = isLastAssistant
-                ? activeModelId
-                : msg.modelsUsed?.[0] ?? null;
+              const isFailedMessage = msg.status === "failed";
+              const displayModels = isLastAssistant
+                ? mergeModelChains(
+                    preStreamModels,
+                    modelsUsed.length > 0
+                      ? modelsUsed
+                      : activeModelId
+                        ? [activeModelId]
+                        : [],
+                  )
+                : mergeModelChains(msg.modelsUsed);
+              const contextBadges = getContextBadges(
+                isLastAssistant ? activeProfile ?? msg.profile : msg.profile,
+                isLastAssistant ? activeMode ?? msg.mode : msg.mode,
+                isLastAssistant ? activeIntent ?? msg.intent : msg.intent,
+                isLastAssistant ? activeTaskType ?? msg.taskType : msg.taskType,
+              );
+              const livePhaseLabel =
+                activeProfile ??
+                activeTaskType ??
+                (activeMode && activeMode !== "auto" ? activeMode : null) ??
+                activeIntent;
 
               return (
                 <div key={msg.id} className="space-y-3">
-                  <div className="flex items-center justify-between gap-2 text-xs font-medium text-slate-400">
-                    <div className="flex items-center gap-2">
-                      <div className="flex h-6 w-6 items-center justify-center rounded-md border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
-                        <Bot className="h-3.5 w-3.5" />
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-400">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div
+                        className={`flex h-6 w-6 items-center justify-center rounded-md border ${
+                          isFailedMessage
+                            ? "border-rose-500/40 bg-rose-500/10 text-rose-400"
+                            : "border-cyan-500/30 bg-cyan-500/10 text-cyan-400"
+                        }`}
+                      >
+                        {isFailedMessage ? (
+                          <AlertCircle className="h-3.5 w-3.5" />
+                        ) : (
+                          <Bot className="h-3.5 w-3.5" />
+                        )}
                       </div>
-                      <span className="text-slate-200">SovereignAI</span>
-                      {displayModelId && <ModelBadge modelId={displayModelId} />}
+                      <span
+                        className={
+                          isFailedMessage ? "text-rose-200" : "text-slate-200"
+                        }
+                      >
+                        SovereignAI
+                      </span>
+                      {isFailedMessage && (
+                        <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-rose-300">
+                          Failed
+                        </span>
+                      )}
+                      {displayModels.length > 0 && (
+                        <ModelChain models={displayModels} />
+                      )}
+                      {contextBadges.map((badge) => (
+                        <span
+                          key={badge}
+                          className="rounded border border-slate-700/80 bg-slate-900/80 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-slate-400"
+                        >
+                          {badge}
+                        </span>
+                      ))}
                     </div>
                     {!isLastAssistant && msg.content.trim().length > 0 && (
                       <CopyResponseButton text={msg.content} />
@@ -531,9 +686,27 @@ export function WorkbenchPage() {
                       />
                     ) : (
                       blocks.length === 0 && (
-                        <div className="flex items-center gap-2 pl-8 text-xs text-slate-400">
+                        <div
+                          title={activeRationale ?? undefined}
+                          className="flex flex-wrap items-center gap-2 pl-8 text-xs text-slate-400"
+                        >
                           <span className="h-2 w-2 animate-pulse rounded-full bg-cyan-400" />
-                          <span>Thinking...</span>
+                          {activeModelId ? (
+                            <span>
+                              Running{" "}
+                              <span className="font-mono text-cyan-300">
+                                {activeModelId}
+                              </span>
+                            </span>
+                          ) : (
+                            <span>Thinking</span>
+                          )}
+                          {livePhaseLabel && (
+                            <span className="rounded border border-slate-700/80 bg-slate-900/80 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-slate-300">
+                              {livePhaseLabel}
+                            </span>
+                          )}
+                          <span className="text-slate-500">...</span>
                         </div>
                       )
                     )
@@ -548,7 +721,13 @@ export function WorkbenchPage() {
                   )}
 
                   {blocks.length > 0 ? (
-                    <div className="space-y-2 pl-8 text-sm leading-relaxed text-slate-200">
+                    <div
+                      className={
+                        isFailedMessage
+                          ? "ml-8 space-y-2 rounded-xl border border-rose-500/35 bg-rose-950/20 px-3.5 py-2.5 text-sm leading-relaxed text-rose-200"
+                          : "space-y-2 pl-8 text-sm leading-relaxed text-slate-200"
+                      }
+                    >
                       {blocks.map((block, blockIdx) =>
                         block.type === "code" ? (
                           <CodeBlock

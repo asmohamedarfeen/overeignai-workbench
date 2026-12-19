@@ -1,6 +1,6 @@
 """Audit Pydantic schemas."""
 
-from backend.app.modules.audit.schemas.audit_schema import (
+from app.modules.audit.schemas.audit_schema import (
     AuditEntry,
     SovereigntyStatus,
 )

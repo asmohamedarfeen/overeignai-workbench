@@ -2,11 +2,11 @@
 
 from fastapi import APIRouter, Query
 
-from backend.app.modules.audit.schemas.audit_schema import (
+from app.modules.audit.schemas.audit_schema import (
     AuditEntry,
     SovereigntyStatus,
 )
-from backend.app.modules.audit.service.audit_service import get_audit_service
+from app.modules.audit.service.audit_service import get_audit_service
 
 router = APIRouter(prefix="/api/v1/audit", tags=["audit"])
 

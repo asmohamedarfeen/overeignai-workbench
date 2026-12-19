@@ -26,12 +26,57 @@ _EXTENSION_MIME_MAP: dict[str, str] = {
 }
 
 
+_FALLBACK_VISION_MODEL = "qwen3.5:9b"
+_DEFAULT_VISION_MAX_TOKENS = 2048
+_DEFAULT_VISION_TEMPERATURE = 0.2
+_DEFAULT_VISION_SYSTEM_PROMPT = (
+    "You are a technical visual inspection assistant. "
+    "Examine the image carefully and report only clearly visible details: "
+    "exact text, labels, tags, equipment identifiers, diagram connections, "
+    "instrument readings, anomalies, or defects. "
+    "Do not fabricate illegible text; explicitly note anything unclear or obscured."
+)
+
+
+def _resolve_vision_config() -> tuple[str, int | None, float | None]:
+    """Resolve vision model ID, num_ctx, and temperature from the model router."""
+    try:
+        from app.modules.router.schemas.router_schema import RouteRequest
+        from app.modules.router.service.router_service import get_router_service
+
+        decision = get_router_service().select_model(
+            RouteRequest(
+                prompt="Analyze image for technical inspection",
+                task_hint="vision",
+                has_image=True,
+            )
+        )
+        return (
+            decision.model_id or _FALLBACK_VISION_MODEL,
+            getattr(decision, "num_ctx", None),
+            getattr(decision, "temperature", None),
+        )
+    except Exception as exc:
+        logger.debug("Falling back to default vision config: %s", exc)
+        return _FALLBACK_VISION_MODEL, None, None
+
+
+def _get_vision_system_prompt() -> str:
+    """Load the vision system prompt lazily from planner prompt_builder with inline fallback."""
+    try:
+        from app.modules.planner.service.prompt_builder import build_vision_system_prompt
+
+        return build_vision_system_prompt()
+    except Exception:
+        return _DEFAULT_VISION_SYSTEM_PROMPT
+
+
 class VisionService:
     """Async vision-language client for local Ollama (`qwen3.5:9b`)."""
 
     def __init__(
         self,
-        default_model: str = "qwen3.5:9b",
+        default_model: str | None = None,
         timeout_seconds: float = 120.0,
     ) -> None:
         self._default_model = default_model
@@ -52,7 +97,8 @@ class VisionService:
         if not cleaned_prompt:
             raise ValueError("Prompt must not be empty")
 
-        selected_model = model or self._default_model
+        router_model, num_ctx, temperature = _resolve_vision_config()
+        selected_model = model or self._default_model or router_model or _FALLBACK_VISION_MODEL
         mime_type = self._resolve_mime_type(filename, content_type)
         encoded_image = base64.b64encode(image_bytes).decode("ascii")
         data_url = f"data:{mime_type};base64,{encoded_image}"
@@ -68,15 +114,25 @@ class VisionService:
             "model": selected_model,
             "messages": [
                 {
+                    "role": "system",
+                    "content": _get_vision_system_prompt(),
+                },
+                {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": cleaned_prompt},
                         {"type": "image_url", "image_url": {"url": data_url}},
                     ],
-                }
+                },
             ],
             "stream": False,
+            "temperature": float(temperature)
+            if temperature is not None
+            else _DEFAULT_VISION_TEMPERATURE,
+            "max_tokens": _DEFAULT_VISION_MAX_TOKENS,
         }
+        if num_ctx:
+            payload["options"] = {"num_ctx": int(num_ctx)}
         if selected_model.startswith("qwen3.5"):
             payload["reasoning_effort"] = "none"
 
@@ -93,6 +149,22 @@ class VisionService:
             resolved_model,
             len(analysis),
         )
+        try:
+            from app.modules.audit.service.audit_service import get_audit_service
+
+            get_audit_service().record_event(
+                action="vision_analyzed",
+                module="vision_ocr",
+                status="success",
+                details={
+                    "model": resolved_model,
+                    "filename": filename,
+                    "prompt_length": len(cleaned_prompt),
+                    "response_length": len(analysis),
+                },
+            )
+        except Exception as exc:
+            logger.debug("Skipped vision audit event: %s", exc)
         return VisionAnalyzeResponse(
             model=resolved_model,
             analysis=analysis,

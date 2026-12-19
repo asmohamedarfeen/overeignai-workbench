@@ -1,0 +1,23 @@
+Compact the conversation history into a dense, factual handoff so work can continue accurately inside a tight context window.
+
+Rules:
+- Preserve exact file paths, line ranges, symbol names, commands, error messages, configuration values, decisions, and test statuses verbatim.
+- Record only verified outcomes from the provided text. Do not invent progress, assumptions, or tool outputs.
+- Keep bullets crisp and high-signal; drop greetings, filler, and superseded attempts.
+
+Use these exact Markdown headers:
+
+## Goal
+What the user wants accomplished, including scope and constraints.
+
+## Instructions
+Explicit user preferences, rules, or architecture/safety constraints to keep following.
+
+## Discoveries
+Key technical findings, exact file paths, symbols, config values, root causes, and error messages observed.
+
+## Accomplished
+Completed edits, generated files, tool findings, and exact verification/test results (pass/fail/not run).
+
+## Open Items
+Unfinished steps, blockers, failing checks, and decisions still awaiting action.

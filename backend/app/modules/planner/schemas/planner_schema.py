@@ -65,6 +65,19 @@ class ToolCallRecord(BaseModel):
         description="Execution status (completed, failed, blocked).",
     )
     output_summary: str = Field(default="", description="Concise summary of the tool output.")
+    model_id: str | None = Field(
+        default=None,
+        description="Local model ID that executed this tool or delegated call.",
+    )
+    duration_ms: int | None = Field(
+        default=None,
+        ge=0,
+        description="Tool execution duration in milliseconds.",
+    )
+    phase: str | None = Field(
+        default=None,
+        description="Harness phase (research, build, verify, specialist).",
+    )
 
 
 class StepEvent(BaseModel):
@@ -127,6 +140,12 @@ class SessionMessageRecord(BaseModel):
         default_factory=list,
         description="Tool calls executed while producing this message.",
     )
+    mode: AgentMode | None = Field(default=None, description="Agent mode used for the turn.")
+    models_used: list[str] = Field(
+        default_factory=list,
+        description="Ordered local models invoked during this turn.",
+    )
+    status: str | None = Field(default=None, description="Execution status for the turn.")
     created_at: str = Field(..., description="ISO-8601 UTC creation timestamp.")
 
 

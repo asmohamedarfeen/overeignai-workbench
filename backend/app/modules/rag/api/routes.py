@@ -59,7 +59,11 @@ async def ingest_uploaded_file(
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_file:
             tmp_file.write(content)
             tmp_path = tmp_file.name
-        return await rag_service.ingest_file(tmp_path)
+        return await rag_service.ingest_file(
+            tmp_path,
+            title=file.filename,
+            source=file.filename,
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

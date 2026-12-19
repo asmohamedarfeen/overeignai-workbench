@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import docx
 import faiss
@@ -124,7 +124,7 @@ class HybridRAGService:
         if not raw_chunks:
             raise ValueError("Document content produced no indexable chunks")
 
-        embed_response = await self._embedding_service.embed(raw_chunks)
+        embed_response = await self._embed_texts(raw_chunks, input_type="document")
         if len(embed_response.embeddings) != len(raw_chunks):
             raise ValueError(
                 "Embedding count mismatch: "
@@ -181,7 +181,12 @@ class HybridRAGService:
             chunks_indexed=len(new_chunks),
         )
 
-    async def ingest_file(self, file_path: str) -> IngestResponse:
+    async def ingest_file(
+        self,
+        file_path: str,
+        title: str | None = None,
+        source: str | None = None,
+    ) -> IngestResponse:
         """Extract text from a local .txt, .md, .pdf, or .docx file and index it."""
         path = Path(file_path)
         if not path.is_file():
@@ -204,20 +209,38 @@ class HybridRAGService:
         if not content.strip():
             raise ValueError(f"No extractable text found in file: {file_path}")
 
+        cleaned_source = (source or "").strip()
+        resolved_title = ((title or "").strip() or path.stem)[:300]
+        resolved_source = (cleaned_source or str(path))[:500]
+        display_filename = Path(cleaned_source).name if cleaned_source else path.name
+
         req = IngestRequest(
-            title=path.stem,
+            title=resolved_title,
             content=content,
-            source=str(path),
-            metadata={"filename": path.name, "extension": ext},
+            source=resolved_source,
+            metadata={"filename": display_filename, "extension": ext},
         )
         return await self.ingest_text(req)
+
+    async def _embed_texts(
+        self,
+        texts: list[str],
+        input_type: Literal["document", "query"],
+    ) -> Any:
+        """Call embedding service with input_type, compatible with legacy mocks without it."""
+        try:
+            return await self._embedding_service.embed(texts, input_type=input_type)
+        except TypeError as exc:
+            if "input_type" not in str(exc):
+                raise
+            return await self._embedding_service.embed(texts)
 
     async def search(self, req: SearchRequest) -> SearchResponse:
         """Run hybrid FAISS + BM25 search fused with Reciprocal Rank Fusion."""
         if not self._chunks or self._index is None:
             return SearchResponse(query=req.query, hits=[])
 
-        embed_response = await self._embedding_service.embed([req.query])
+        embed_response = await self._embed_texts([req.query], input_type="query")
         if not embed_response.embeddings:
             return SearchResponse(query=req.query, hits=[])
 

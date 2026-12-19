@@ -116,6 +116,22 @@ class OCRService:
 
         blocks = _parse_ocr_result(raw_result)
         full_text = "\n".join(block.text for block in blocks)
+        try:
+            from app.modules.audit.service.audit_service import get_audit_service
+
+            get_audit_service().record_event(
+                action="ocr_extracted",
+                module="vision_ocr",
+                status="success",
+                details={
+                    "filename": path.name,
+                    "engine": "paddleocr",
+                    "blocks_count": len(blocks),
+                    "text_length": len(full_text),
+                },
+            )
+        except Exception as exc:
+            logger.debug("Skipped OCR audit event: %s", exc)
         return OCRResponse(text=full_text, blocks=blocks, engine="paddleocr")
 
     def extract_from_bytes(

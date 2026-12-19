@@ -5,10 +5,10 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from backend.app.core.config import get_settings
-from backend.app.core.egress_monitor import get_egress_monitor
-from backend.app.core.logging import get_logger
-from backend.app.modules.audit.schemas.audit_schema import (
+from app.core.config import get_settings
+from app.core.egress_monitor import get_egress_monitor
+from app.core.logging import get_logger
+from app.modules.audit.schemas.audit_schema import (
     AuditEntry,
     SovereigntyStatus,
 )

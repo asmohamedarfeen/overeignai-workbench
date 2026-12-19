@@ -16,6 +16,9 @@ export interface ModelInfo {
   ram_gb: number;
   num_ctx: number;
   resident: boolean;
+  supports_tools?: boolean;
+  prompt_template?: string | null;
+  temperature?: number | null;
 }
 
 /** Input payload for selecting the optimal local model. */
@@ -33,6 +36,9 @@ export interface RouteDecision {
   rationale: string;
   estimated_ram_gb: number;
   num_ctx: number;
+  supports_tools?: boolean;
+  prompt_template?: string | null;
+  temperature?: number | null;
 }
 
 /** Lightweight conversation turn sent as history context to the task runner. */
@@ -66,6 +72,9 @@ export interface ToolCallRecord {
   args: Record<string, unknown>;
   status: string;
   output_summary: string;
+  model_id?: string | null;
+  duration_ms?: number | null;
+  phase?: string | null;
 }
 
 /** Persisted message within a local Workbench conversation thread. */
@@ -76,6 +85,10 @@ export interface ThreadMessage {
   createdAt: string;
   intent?: IntentKind;
   mode?: AgentMode;
+  profile?: string | null;
+  taskType?: string | null;
+  rationale?: string | null;
+  status?: string;
   toolCalls?: ToolCallRecord[];
   modelsUsed?: string[];
   externalCalls?: number;
@@ -97,8 +110,31 @@ export type WorkbenchStepEventName =
   | "session_started"
   | "tool_call"
   | "tool_result"
+  | "model_switched"
   | "task_completed"
   | "task_error";
+
+/** Payload emitted with the session_started SSE event. */
+export interface SessionStartedEventData {
+  session_id?: string;
+  task_id?: string;
+  mode?: AgentMode;
+  intent?: IntentKind;
+  model_id?: string;
+  rationale?: string;
+  task_type?: string;
+  profile?: string;
+  estimated_ram_gb?: number;
+  num_ctx?: number;
+}
+
+/** Payload emitted with the model_switched SSE event. */
+export interface ModelSwitchedEventData {
+  from_model: string;
+  to_model: string;
+  reason: string;
+  role?: string;
+}
 
 /** Server-Sent Event payload emitted during task streaming. */
 export interface StepEvent {
@@ -130,19 +166,23 @@ export interface SessionInfo {
   message_count?: number;
 }
 
+/** Single message record returned inside a backend SessionDetail payload. */
+export interface SessionMessageRecord {
+  id?: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at?: string;
+  intent?: IntentKind;
+  mode?: AgentMode;
+  status?: string;
+  model_id?: string | null;
+  tool_calls?: ToolCallRecord[];
+  models_used?: string[];
+}
+
 /** Detailed backend session payload including conversation history. */
 export interface SessionDetail extends SessionInfo {
-  messages?: Array<{
-    id?: string;
-    role: "user" | "assistant";
-    content: string;
-    created_at?: string;
-    intent?: IntentKind;
-    mode?: AgentMode;
-    model_id?: string | null;
-    tool_calls?: ToolCallRecord[];
-    models_used?: string[];
-  }>;
+  messages?: SessionMessageRecord[];
 }
 
 /** Request payload for ingesting text into the local RAG index. */

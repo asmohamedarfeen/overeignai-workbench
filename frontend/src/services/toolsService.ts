@@ -39,7 +39,7 @@ export function extractOcr(file: File | Blob, filename?: string): Promise<OCRRes
   return requestFormData<OCRResponse>("/api/v1/ocr/extract", formData);
 }
 
-/** Analyze an uploaded image with a prompt using local Qwen2.5-VL via Ollama. */
+/** Analyze an uploaded image with a prompt using local qwen3.5:9b via Ollama. */
 export function analyzeVision(
   file: File | Blob,
   prompt = "Analyze this image and extract key information.",

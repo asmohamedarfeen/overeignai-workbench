@@ -83,8 +83,9 @@ async def analyze_image(
     file: Annotated[UploadFile, File(...)],
     vision_service: Annotated[VisionService, Depends(get_vision_service)],
     prompt: Annotated[str, Form()] = "Analyze this image and extract key information.",
+    model: Annotated[str | None, Form()] = None,
 ) -> VisionAnalyzeResponse:
-    """Analyze an uploaded image with a prompt using local Qwen2.5-VL via Ollama."""
+    """Analyze an uploaded image with a prompt using local qwen3.5:9b via Ollama."""
     data = await file.read()
     if not data:
         raise HTTPException(
@@ -93,12 +94,14 @@ async def analyze_image(
         )
 
     filename = file.filename or "upload.png"
+    selected_model = (model.strip() or None) if model else None
     try:
         return await vision_service.analyze_image(
             image_bytes=data,
             prompt=prompt,
             filename=filename,
             content_type=file.content_type,
+            model=selected_model,
         )
     except ValueError as exc:
         raise HTTPException(

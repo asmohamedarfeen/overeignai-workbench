@@ -20,6 +20,7 @@ import type {
   HealthResponse,
   IntentKind,
   ModelInfo,
+  ModelSwitchedEventData,
   SessionInfo,
   SovereigntyStatus,
   StepEvent,
@@ -87,6 +88,11 @@ export interface WorkbenchState {
   activeModelId: string | null;
   activeIntent: IntentKind | null;
   activeMode: AgentMode | null;
+  activeRationale: string | null;
+  activeTaskType: string | null;
+  activeProfile: string | null;
+  modelsUsed: string[];
+  modelSwitches: ModelSwitchedEventData[];
   isStreaming: boolean;
   events: StepEvent[];
   toolCalls: ToolCallRecord[];
@@ -107,6 +113,11 @@ const initialState: WorkbenchState = {
   activeModelId: null,
   activeIntent: null,
   activeMode: null,
+  activeRationale: null,
+  activeTaskType: null,
+  activeProfile: null,
+  modelsUsed: [],
+  modelSwitches: [],
   isStreaming: false,
   events: [],
   toolCalls: [],
@@ -145,6 +156,18 @@ type WorkbenchAction =
 
 function asString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function appendModelUsed(models: string[], modelId: string): string[] {
+  const trimmed = modelId.trim();
+  if (!trimmed || models[models.length - 1] === trimmed) {
+    return models;
+  }
+  return [...models, trimmed];
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -209,6 +232,11 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
         activeModelId: null,
         activeIntent: null,
         activeMode: null,
+        activeRationale: null,
+        activeTaskType: null,
+        activeProfile: null,
+        modelsUsed: [],
+        modelSwitches: [],
         isStreaming: true,
         events: [],
         toolCalls: [],
@@ -223,6 +251,11 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
       let nextModelId = state.activeModelId;
       let nextIntent = state.activeIntent;
       let nextMode = state.activeMode;
+      let nextRationale = state.activeRationale;
+      let nextTaskType = state.activeTaskType;
+      let nextProfile = state.activeProfile;
+      let nextModelsUsed = state.modelsUsed;
+      let nextModelSwitches = state.modelSwitches;
       let nextToolCalls = state.toolCalls;
       let nextResult = state.result;
       let nextError = state.error;
@@ -233,17 +266,53 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
         nextTaskId = asString(event.data.task_id) ?? nextTaskId;
         nextMode = asAgentMode(event.data.mode) ?? nextMode;
         nextIntent = asIntentKind(event.data.intent) ?? nextIntent;
-        nextModelId = asString(event.data.model_id) ?? nextModelId;
+        nextRationale = asString(event.data.rationale) ?? nextRationale;
+        nextTaskType = asString(event.data.task_type) ?? nextTaskType;
+        nextProfile = asString(event.data.profile) ?? nextProfile;
+        const startedModel = asString(event.data.model_id);
+        if (startedModel) {
+          nextModelId = startedModel;
+          nextModelsUsed = appendModelUsed(nextModelsUsed, startedModel);
+        }
+      } else if (event.event === "model_switched") {
+        const fromModel = asString(event.data.from_model);
+        const toModel = asString(event.data.to_model);
+        const reason = asString(event.data.reason) ?? "";
+        const role = asString(event.data.role);
+        if (fromModel && nextModelsUsed.length === 0) {
+          nextModelsUsed = appendModelUsed(nextModelsUsed, fromModel);
+        }
+        if (toModel) {
+          nextModelId = toModel;
+          nextModelsUsed = appendModelUsed(nextModelsUsed, toModel);
+        }
+        if (fromModel || toModel) {
+          nextModelSwitches = [
+            ...nextModelSwitches,
+            {
+              from_model: fromModel ?? nextModelId ?? "",
+              to_model: toModel ?? nextModelId ?? "",
+              reason,
+              ...(role ? { role } : {}),
+            },
+          ];
+        }
       } else if (event.event === "tool_call") {
         const callId = asString(event.data.call_id);
         const toolName = asString(event.data.tool_name);
         if (callId && toolName) {
+          const modelId = asString(event.data.model_id);
+          const durationMs = asNumber(event.data.duration_ms);
+          const phase = asString(event.data.phase);
           nextToolCalls = upsertToolCall(nextToolCalls, {
             call_id: callId,
             tool_name: toolName,
             args: asRecord(event.data.args),
             status: "running",
             output_summary: "",
+            ...(modelId !== null ? { model_id: modelId } : {}),
+            ...(durationMs !== null ? { duration_ms: durationMs } : {}),
+            ...(phase !== null ? { phase } : {}),
           });
         }
       } else if (event.event === "tool_result") {
@@ -253,12 +322,18 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
         const outputSummary = asString(event.data.output_summary) ?? "";
         if (callId) {
           const existing = nextToolCalls.find((t) => t.call_id === callId);
+          const modelId = asString(event.data.model_id) ?? existing?.model_id;
+          const durationMs = asNumber(event.data.duration_ms) ?? existing?.duration_ms;
+          const phase = asString(event.data.phase) ?? existing?.phase;
           nextToolCalls = upsertToolCall(nextToolCalls, {
             call_id: callId,
             tool_name: existing?.tool_name ?? toolName,
             args: existing?.args ?? {},
             status,
             output_summary: outputSummary,
+            ...(modelId !== undefined ? { model_id: modelId } : {}),
+            ...(durationMs !== undefined ? { duration_ms: durationMs } : {}),
+            ...(phase !== undefined ? { phase } : {}),
           });
         }
       } else if (event.event === "task_completed" && isTaskResult(event.data)) {
@@ -269,7 +344,8 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
         nextMode = event.data.mode ?? nextMode;
         nextIntent = event.data.intent ?? nextIntent;
         if (event.data.models_used.length > 0) {
-          nextModelId = event.data.models_used[0];
+          nextModelsUsed = event.data.models_used;
+          nextModelId = event.data.models_used[event.data.models_used.length - 1];
         }
       } else if (event.event === "task_error") {
         nextError = asString(event.data.error) ?? "Task execution failed.";
@@ -283,6 +359,11 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
         activeModelId: nextModelId,
         activeIntent: nextIntent,
         activeMode: nextMode,
+        activeRationale: nextRationale,
+        activeTaskType: nextTaskType,
+        activeProfile: nextProfile,
+        modelsUsed: nextModelsUsed,
+        modelSwitches: nextModelSwitches,
         isStreaming: nextStreaming,
         events: nextEvents,
         toolCalls: nextToolCalls,
@@ -309,6 +390,11 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
         activeModelId: null,
         activeIntent: null,
         activeMode: null,
+        activeRationale: null,
+        activeTaskType: null,
+        activeProfile: null,
+        modelsUsed: [],
+        modelSwitches: [],
         isStreaming: false,
         events: [],
         toolCalls: [],
@@ -581,6 +667,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
               createdAt: m.created_at ?? new Date().toISOString(),
               intent: m.intent,
               mode: m.mode,
+              status: m.status,
               toolCalls: m.tool_calls ?? [],
               modelsUsed:
                 m.models_used ?? (m.model_id ? [m.model_id] : []),

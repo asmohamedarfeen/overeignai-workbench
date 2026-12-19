@@ -6,7 +6,9 @@ import asyncio
 import functools
 import inspect
 import json
+import time
 from collections.abc import AsyncIterator, Callable
+from contextvars import ContextVar, Token
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
@@ -34,7 +36,13 @@ from app.modules.planner.schemas.planner_schema import (
     TaskResult,
     ToolCallRecord,
 )
-from app.modules.planner.service.classifier import classify_task
+from app.modules.planner.service.classifier import classify_task, is_image_path
+from app.modules.planner.service.prompt_builder import (
+    AgentProfile,
+    build_coder_system_prompt,
+    build_system_prompt,
+    resolve_agent_profile,
+)
 from app.modules.planner.service.workspace_tools import (
     edit_file_tool,
     list_directory_tool,
@@ -95,49 +103,34 @@ except ImportError:  # pragma: no cover
 
 _logger = get_logger(__name__)
 
-_CHAT_SYSTEM_PROMPT = (
-    "You are SovereignAI Workbench, an air-gapped enterprise AI assistant running 100% locally. "
-    "Respond concisely, clearly, and helpfully."
-)
-
-_AGENT_SYSTEM_PROMPT = (
-    "You are SovereignAI Workbench, an air-gapped enterprise AI assistant. "
-    "Execute the user's task accurately using only local tools and models.\n\n"
-    "Execution workflow (Plan -> Build -> Verify):\n"
-    "1. Plan: Inspect existing files, folders, or knowledge base docs before editing.\n"
-    "2. Build: Make targeted, minimal edits with edit_file_tool or write_file_tool.\n"
-    "3. Verify: Re-read modified sections or run checks via run_workspace_command_tool / "
-    "sandbox_exec_tool to confirm everything works, and report only directly observed results.\n"
-    "4. Be efficient: use relative paths inside the active workspace, use search_files_tool "
-    "before reading large files, never include line numbers like '6: ' in edit_file_tool "
-    "target/replacement (or pass start_line/end_line), and synthesize promptly.\n\n"
-    "Available local tools (use whichever are equipped for this mode):\n"
-    "- rag_search_tool: Search the internal Knowledge Base, SOPs, and engineering manuals.\n"
-    "- sandbox_exec_tool: Run and verify Python or bash code in the isolated "
-    "--network=none sandbox.\n"
-    "- ocr_extract_tool: Extract text from scanned documents, PDFs, or images.\n"
-    "- vision_analyze_tool: Analyze diagrams, P&IDs, schematics, or photos.\n"
-    "- generate_document_tool: Create downloadable .docx, .pptx, .xlsx, .md, "
-    "or .json deliverables.\n"
-    "- embed_text_tool: Generate local vector embeddings via Ollama.\n"
-    "- list_directory_tool: List files and subdirectories in a local folder.\n"
-    "- read_file_tool: Read a local file with line numbers.\n"
-    "- search_files_tool: Search for text across files in a local folder.\n"
-    "- write_file_tool: Create or overwrite a file inside the workspace.\n"
-    "- edit_file_tool: Replace exact text or a start_line/end_line range in an existing file.\n"
-    "- run_workspace_command_tool: Run local build/test commands in the active workspace.\n"
-    "- search_session_history_tool: Recall exact earlier messages or tool results "
-    "from this session."
-)
-
-_PLAN_SYSTEM_PROMPT = (
-    "You are SovereignAI Workbench in read-only planning mode. "
-    "Analyze the problem, inspect relevant knowledge base docs, workspace files, or earlier "
-    "session history (search_session_history_tool) using read-only tools, and produce a clear, "
-    "actionable implementation plan without modifying state or executing code."
-)
-
 _MAX_IDENTICAL_TOOL_CALLS = 3
+
+_TOOL_PHASES: dict[str, str] = {
+    "rag_search_tool": "research",
+    "ocr_extract_tool": "research",
+    "vision_analyze_tool": "research",
+    "list_directory_tool": "research",
+    "read_file_tool": "research",
+    "search_files_tool": "research",
+    "search_session_history_tool": "research",
+    "embed_text_tool": "research",
+    "delegate_coder_tool": "specialist",
+    "write_file_tool": "build",
+    "edit_file_tool": "build",
+    "generate_document_tool": "build",
+    "sandbox_exec_tool": "verify",
+    "run_workspace_command_tool": "verify",
+}
+
+_active_delegation_ctx: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_active_delegation_ctx", default=None
+)
+
+
+def _record_model_used(models_used: list[str], model_id: str) -> None:
+    """Append *model_id* to *models_used* when not already the most recent entry."""
+    if not models_used or models_used[-1] != model_id:
+        models_used.append(model_id)
 
 
 async def ocr_extract_tool(file_path: str) -> str:
@@ -148,7 +141,7 @@ async def ocr_extract_tool(file_path: str) -> str:
 
 async def embed_text_tool(
     texts: list[str],
-    model: str = "nomic-embed-text",
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Generate local vector embeddings via Ollama."""
     embed_response = await get_embedding_service().embed(texts, model=model)
@@ -163,7 +156,7 @@ async def vision_analyze_tool(
     file_path: str,
     prompt: str = "Analyze this engineering image, scan, or diagram.",
 ) -> str:
-    """Analyze a local image or diagram using Qwen2.5-VL."""
+    """Analyze a local image or diagram using qwen3.5:9b."""
     path = Path(file_path)
     data = await asyncio.to_thread(path.read_bytes)
     response = await get_vision_service().analyze_image(
@@ -212,6 +205,73 @@ async def generate_document_tool(
     return result.model_dump()
 
 
+async def delegate_coder_tool(
+    task: str,
+    context: str = "",
+    language: str = "python",
+) -> str:
+    """Delegate code generation, refactoring, or debugging to the tool-free coding specialist."""
+    ctx = _active_delegation_ctx.get()
+    harness: WorkbenchHarness = ctx["harness"] if ctx is not None else get_workbench_harness()
+    decision = get_router_service().select_model(
+        RouteRequest(prompt=f"{task}\n{context}", task_hint="coding")
+    )
+    coder_model_id = decision.model_id
+    coder_system_prompt = build_coder_system_prompt(language=language)
+    coder_prompt = f"Task:\n{task.strip()}"
+    if context.strip():
+        coder_prompt = f"{coder_prompt}\n\nRelevant Code / Context:\n{context.strip()}"
+
+    if ctx is not None:
+        from_model = str(ctx.get("active_model_id") or "")
+        models_used: list[str] = ctx["models_used"]
+        event_queue: asyncio.Queue[StepEvent | None] = ctx["event_queue"]
+        _record_model_used(models_used, coder_model_id)
+        get_audit_service().record_event(
+            action="specialist_delegated",
+            module="planner",
+            actor="workbench_harness",
+            status="success",
+            details={
+                "task_id": ctx.get("task_id"),
+                "session_id": ctx.get("session_id"),
+                "from_model": from_model,
+                "to_model": coder_model_id,
+                "role": decision.role,
+                "language": language,
+            },
+        )
+        await event_queue.put(
+            StepEvent(
+                event="model_switched",
+                data={
+                    "task_id": ctx.get("task_id"),
+                    "session_id": ctx.get("session_id"),
+                    "from_model": from_model,
+                    "to_model": coder_model_id,
+                    "role": decision.role,
+                    "reason": f"Delegated {language} coding subtask to {coder_model_id}",
+                },
+            )
+        )
+
+    try:
+        output = await harness.run_agent_prompt(
+            model_id=coder_model_id,
+            prompt=coder_prompt,
+            tools=[],
+            system_prompt=coder_system_prompt,
+            thinking=False,
+        )
+        return output
+    except Exception as exc:
+        _logger.warning(f"Coding specialist {coder_model_id} failed: {exc}")
+        return (
+            f"Coding specialist ({coder_model_id}) unavailable: {exc}. "
+            "Proceed directly with your own implementation and verify it with tools."
+        )
+
+
 _READ_ONLY_TOOLS: list[Callable[..., Any]] = [
     rag_search_tool,
     ocr_extract_tool,
@@ -236,6 +296,7 @@ _ALL_TOOLS: list[Callable[..., Any]] = [
     edit_file_tool,
     run_workspace_command_tool,
     search_session_history_tool,
+    delegate_coder_tool,
 ]
 
 
@@ -335,7 +396,12 @@ def _compact_in_turn_history(messages: list[Any], max_total_chars: int = 9_000) 
     return compacted
 
 
-def _build_openai_model(model_id: str, base_url: str, thinking: bool = False) -> Any:
+def _build_openai_model(
+    model_id: str,
+    base_url: str,
+    thinking: bool = False,
+    temperature: float | None = None,
+) -> Any:
     """Construct a PydanticAI OpenAI-compatible model targeting local Ollama."""
     if _OpenAIModel is None:
         raise RuntimeError("pydantic-ai OpenAI model integration is not installed")
@@ -348,6 +414,8 @@ def _build_openai_model(model_id: str, base_url: str, thinking: bool = False) ->
         settings_kwargs: dict[str, Any] = {"max_tokens": 4096}
         if not thinking and model_id.startswith("qwen3"):
             settings_kwargs["openai_reasoning_effort"] = "none"
+        if temperature is not None:
+            settings_kwargs["temperature"] = temperature
         model_settings = _OpenAIChatModelSettings(**settings_kwargs)
 
     if _OllamaProvider is not None:
@@ -418,18 +486,33 @@ class _ToolCallTracker:
         task_id: str,
         session_id: str,
         event_queue: asyncio.Queue[StepEvent | None],
+        active_model_id: str | None = None,
     ) -> None:
         self._task_id = task_id
         self._session_id = session_id
         self._queue = event_queue
+        self.active_model_id = active_model_id
         self.records: list[ToolCallRecord] = []
         self._last_signature: tuple[str, str] | None = None
         self._repeat_count = 0
         self._seen_counts: dict[tuple[str, str], int] = {}
 
+    def _tool_model_id(self, tool_name: str) -> str | None:
+        """Return the model ID attributed to *tool_name*."""
+        if tool_name == "delegate_coder_tool":
+            return get_router_service().get_preferred_model_id("coding")
+        if tool_name == "ocr_extract_tool":
+            return get_router_service().get_preferred_model_id("ocr")
+        if tool_name == "embed_text_tool":
+            return get_router_service().get_preferred_model_id("embeddings")
+        if tool_name == "vision_analyze_tool":
+            return get_router_service().get_preferred_model_id("vision")
+        return self.active_model_id
+
     def wrap(self, fn: Callable[..., Any]) -> Callable[..., Any]:
         """Wrap an async tool function to stream events and guard against doom loops."""
         sig = inspect.signature(fn)
+        phase = _TOOL_PHASES.get(fn.__name__)
 
         @functools.wraps(fn)
         async def _wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -438,6 +521,7 @@ class _ToolCallTracker:
             args_dict = dict(bound.arguments)
             call_id = uuid4().hex[:12]
             signature = (fn.__name__, json.dumps(args_dict, sort_keys=True, default=str))
+            tool_model_id = self._tool_model_id(fn.__name__)
 
             if signature == self._last_signature:
                 self._repeat_count += 1
@@ -456,6 +540,8 @@ class _ToolCallTracker:
                         "call_id": call_id,
                         "tool_name": fn.__name__,
                         "args": args_dict,
+                        "model_id": tool_model_id,
+                        "phase": phase,
                     },
                 )
             )
@@ -474,6 +560,9 @@ class _ToolCallTracker:
                     args=args_dict,
                     status="blocked",
                     output_summary=summary,
+                    model_id=tool_model_id,
+                    duration_ms=0,
+                    phase=phase,
                 )
                 self.records.append(record)
                 await self._queue.put(
@@ -486,6 +575,9 @@ class _ToolCallTracker:
                             "tool_name": fn.__name__,
                             "status": "blocked",
                             "output_summary": summary,
+                            "model_id": tool_model_id,
+                            "duration_ms": 0,
+                            "phase": phase,
                         },
                     )
                 )
@@ -494,16 +586,19 @@ class _ToolCallTracker:
                     "from the information already gathered."
                 )
 
+            started = time.perf_counter()
             try:
                 result = await fn(*args, **kwargs)
                 status = "completed"
                 summary = _summarize(
-                    json.dumps(result, default=str) if not isinstance(result, str) else result
+                    json.dumps(result, default=str) if not isinstance(result, str) else result,
+                    max_len=320,
                 )
             except Exception as exc:
                 status = "failed"
-                summary = _summarize(f"Tool error: {exc}")
+                summary = _summarize(f"Tool error: {exc}", max_len=320)
                 result = summary
+            duration_ms = max(0, int((time.perf_counter() - started) * 1000))
 
             record = ToolCallRecord(
                 call_id=call_id,
@@ -511,6 +606,9 @@ class _ToolCallTracker:
                 args=args_dict,
                 status=status,
                 output_summary=summary,
+                model_id=tool_model_id,
+                duration_ms=duration_ms,
+                phase=phase,
             )
             self.records.append(record)
             await self._queue.put(
@@ -523,6 +621,9 @@ class _ToolCallTracker:
                         "tool_name": fn.__name__,
                         "status": status,
                         "output_summary": summary,
+                        "model_id": tool_model_id,
+                        "duration_ms": duration_ms,
+                        "phase": phase,
                     },
                 )
             )
@@ -591,7 +692,7 @@ class SessionLoop:
 
         router = get_router_service()
         if intent == "chat":
-            # Keep fast chat on resident qwen3.5:4b to avoid double VRAM swaps on 8 GB GPUs.
+            # Keep fast conversational turns on resident qwen3.5:4b for instant response.
             return router.select_model(RouteRequest(prompt=prompt, task_hint="routing"))
 
         hint: TaskType | None = None
@@ -608,7 +709,16 @@ class SessionLoop:
             hint = cast(TaskType, task_type)
 
         normalized = prompt.lower()
-        deep_research_kws = ("research", "investigate", "deep dive", "audit", "review", "analyze")
+        deep_research_kws = (
+            "research",
+            "investigate",
+            "deep dive",
+            "audit",
+            "review",
+            "analyze",
+            "compare",
+            "evaluate",
+        )
         if hint in (None, "routing", "summarization") and any(
             kw in normalized for kw in deep_research_kws
         ):
@@ -617,9 +727,13 @@ class SessionLoop:
         decision = router.select_model(
             RouteRequest(prompt=prompt, task_hint=hint, has_image=has_file)
         )
-        # qwen2.5-coder:7b emits raw JSON text when multi-tool schemas are attached in Ollama;
-        # promote tool-equipped coding tasks to qwen3.5:9b (with qwen3.5:4b automatic fallback).
-        if decision.model_id == "qwen2.5-coder:7b":
+        # Non-tool specialist models (e.g. qwen2.5-coder:7b emits raw JSON text when multi-tool
+        # schemas are attached in Ollama) are orchestrated by qwen3.5:9b, which delegates code
+        # generation/refactoring cleanly via tool-free delegate_coder_tool.
+        if decision.model_id == "qwen2.5-coder:7b" or (
+            not decision.supports_tools
+            and decision.model_id not in ("paddleocr", "nomic-embed-text")
+        ):
             return router.select_model(RouteRequest(prompt=prompt, task_hint="planning"))
         # Non-chat specialized models (paddleocr, nomic-embed-text) cannot serve LLM chat turns;
         # use the resident Qwen3.5 model while keeping OCR/embedding tools available.
@@ -634,11 +748,21 @@ class SessionLoop:
         repo = self._harness.session_repo
 
         has_file = req.file_path is not None
+        has_image = is_image_path(req.file_path)
         has_workspace = bool(req.workspace_path and req.workspace_path.strip())
         intent, task_type = classify_task(
-            req.prompt, req.mode, has_file=has_file, has_workspace=has_workspace
+            req.prompt,
+            req.mode,
+            has_file=has_file,
+            has_workspace=has_workspace,
+            file_path=req.file_path,
         )
-        decision = self._select_model(req.prompt, intent, task_type, has_file=has_file)
+        decision = self._select_model(req.prompt, intent, task_type, has_file=has_image)
+        profile: AgentProfile = (
+            "chat"
+            if intent == "chat"
+            else resolve_agent_profile(req.mode, decision.task_type, req.prompt)
+        )
 
         get_audit_service().record_event(
             action="session_routed",
@@ -650,8 +774,11 @@ class SessionLoop:
                 "session_id": session_id,
                 "mode": req.mode,
                 "intent": intent,
+                "profile": profile,
                 "task_type": decision.task_type,
                 "model_id": decision.model_id,
+                "prompt_template": decision.prompt_template,
+                "num_ctx": decision.num_ctx,
             },
         )
 
@@ -662,7 +789,13 @@ class SessionLoop:
                 "task_id": task_id,
                 "mode": req.mode,
                 "intent": intent,
+                "profile": profile,
+                "task_type": decision.task_type,
                 "model_id": decision.model_id,
+                "rationale": decision.rationale,
+                "estimated_ram_gb": decision.estimated_ram_gb,
+                "num_ctx": decision.num_ctx,
+                "prompt_template": decision.prompt_template,
             },
         )
 
@@ -680,6 +813,14 @@ class SessionLoop:
         models_used: list[str] = [decision.model_id]
 
         if intent == "chat":
+            chat_system_prompt = build_system_prompt(
+                model_id=decision.model_id,
+                profile="chat",
+                tool_names=(),
+                task_type=decision.task_type,
+                prompt_template=decision.prompt_template,
+                role=decision.role,
+            )
             prompt_text = _format_prompt_with_context(
                 req.prompt,
                 history,
@@ -690,7 +831,7 @@ class SessionLoop:
                     model_id=decision.model_id,
                     prompt=prompt_text,
                     tools=[],
-                    system_prompt=_CHAT_SYSTEM_PROMPT,
+                    system_prompt=chat_system_prompt,
                     thinking=req.thinking,
                 )
             except ValueError:
@@ -700,13 +841,31 @@ class SessionLoop:
                     _logger.warning(
                         f"Chat model {decision.model_id} failed ({exc}); falling back to qwen3.5:4b"
                     )
+                    yield StepEvent(
+                        event="model_switched",
+                        data={
+                            "task_id": task_id,
+                            "session_id": session_id,
+                            "from_model": decision.model_id,
+                            "to_model": "qwen3.5:4b",
+                            "role": "router_planner",
+                            "reason": f"Fallback after {decision.model_id} error: {exc}",
+                        },
+                    )
                     try:
-                        models_used.append("qwen3.5:4b")
+                        _record_model_used(models_used, "qwen3.5:4b")
+                        fb_prompt = build_system_prompt(
+                            model_id="qwen3.5:4b",
+                            profile="chat",
+                            tool_names=(),
+                            task_type=decision.task_type,
+                            role="router_planner",
+                        )
                         final_output = await self._harness.run_agent_prompt(
                             model_id="qwen3.5:4b",
                             prompt=prompt_text,
                             tools=[],
-                            system_prompt=_CHAT_SYSTEM_PROMPT,
+                            system_prompt=fb_prompt,
                             thinking=req.thinking,
                         )
                     except Exception as fb_exc:
@@ -723,10 +882,22 @@ class SessionLoop:
                 task_id=task_id,
                 session_id=session_id,
                 event_queue=event_queue,
+                active_model_id=decision.model_id,
             )
             base_tools = _READ_ONLY_TOOLS if req.mode == "plan" else _ALL_TOOLS
             wrapped_tools = [tracker.wrap(tool) for tool in base_tools]
-            system_prompt = _PLAN_SYSTEM_PROMPT if req.mode == "plan" else _AGENT_SYSTEM_PROMPT
+            equipped_names = [tool.__name__ for tool in base_tools]
+            system_prompt = build_system_prompt(
+                model_id=decision.model_id,
+                profile=profile,
+                tool_names=equipped_names,
+                workspace_path=req.workspace_path,
+                file_path=req.file_path,
+                task_type=decision.task_type,
+                prompt_template=decision.prompt_template,
+                role=decision.role,
+                max_steps=req.max_steps,
+            )
             prompt_text = _format_prompt_with_context(
                 req.prompt,
                 history,
@@ -749,17 +920,34 @@ class SessionLoop:
                     "Provide the clearest, most complete final answer possible from the findings "
                     "above, and note any remaining unchecked items if relevant."
                 )
+                synthesis_system_prompt = build_system_prompt(
+                    model_id=target_model,
+                    profile="synthesis",
+                    tool_names=(),
+                    workspace_path=req.workspace_path,
+                    file_path=req.file_path,
+                    task_type=decision.task_type,
+                )
                 return await self._harness.run_agent_prompt(
                     model_id=target_model,
                     prompt=synthesis_prompt,
                     tools=[],
-                    system_prompt=_CHAT_SYSTEM_PROMPT,
+                    system_prompt=synthesis_system_prompt,
                     thinking=req.thinking,
                 )
 
             async def _execute_agent() -> str:
                 ws_token = set_active_workspace(req.workspace_path)
                 sess_tokens = set_active_session(session_id, repo)
+                deleg_ctx: dict[str, Any] = {
+                    "harness": self._harness,
+                    "task_id": task_id,
+                    "session_id": session_id,
+                    "active_model_id": decision.model_id,
+                    "models_used": models_used,
+                    "event_queue": event_queue,
+                }
+                deleg_token: Token[dict[str, Any] | None] = _active_delegation_ctx.set(deleg_ctx)
                 try:
                     try:
                         return await self._harness.run_agent_prompt(
@@ -789,7 +977,22 @@ class SessionLoop:
                             f"Agent model {decision.model_id} failed ({exc}); "
                             "falling back to qwen3.5:4b with preserved progress"
                         )
-                        models_used.append("qwen3.5:4b")
+                        _record_model_used(models_used, "qwen3.5:4b")
+                        deleg_ctx["active_model_id"] = "qwen3.5:4b"
+                        tracker.active_model_id = "qwen3.5:4b"
+                        await event_queue.put(
+                            StepEvent(
+                                event="model_switched",
+                                data={
+                                    "task_id": task_id,
+                                    "session_id": session_id,
+                                    "from_model": decision.model_id,
+                                    "to_model": "qwen3.5:4b",
+                                    "role": "router_planner",
+                                    "reason": f"Fallback after {decision.model_id} error: {exc}",
+                                },
+                            )
+                        )
                         fallback_prompt = prompt_text
                         if tracker.records:
                             progress = "\n".join(
@@ -802,12 +1005,22 @@ class SessionLoop:
                                 "(do not redo completed work):\n"
                                 f"{progress}"
                             )
+                        fallback_system_prompt = build_system_prompt(
+                            model_id="qwen3.5:4b",
+                            profile=profile,
+                            tool_names=equipped_names,
+                            workspace_path=req.workspace_path,
+                            file_path=req.file_path,
+                            task_type=decision.task_type,
+                            role="router_planner",
+                            max_steps=req.max_steps,
+                        )
                         try:
                             return await self._harness.run_agent_prompt(
                                 model_id="qwen3.5:4b",
                                 prompt=fallback_prompt,
                                 tools=wrapped_tools,
-                                system_prompt=system_prompt,
+                                system_prompt=fallback_system_prompt,
                                 thinking=req.thinking,
                                 max_steps=req.max_steps,
                             )
@@ -820,6 +1033,7 @@ class SessionLoop:
                                 return await _synthesize_from_progress("qwen3.5:4b")
                             raise
                 finally:
+                    _active_delegation_ctx.reset(deleg_token)
                     reset_active_session(sess_tokens)
                     reset_active_workspace(ws_token)
                     await event_queue.put(None)
@@ -909,12 +1123,25 @@ class WorkbenchHarness:
         settings = get_settings()
         get_egress_monitor().assert_local_url(settings.ollama_base_url)
 
+        model_info = get_router_service().get_model_info(model_id)
         model = _build_openai_model(
             model_id=model_id,
             base_url=settings.ollama_base_url,
             thinking=thinking,
+            temperature=model_info.temperature if model_info is not None else None,
         )
-        effective_prompt = system_prompt if system_prompt is not None else _AGENT_SYSTEM_PROMPT
+        equipped_tools = _ALL_TOOLS if tools is None else tools
+        effective_prompt = (
+            system_prompt
+            if system_prompt is not None
+            else build_system_prompt(
+                model_id=model_id,
+                profile="build",
+                tool_names=[fn.__name__ for fn in equipped_tools],
+                prompt_template=model_info.prompt_template if model_info is not None else None,
+                role=model_info.role if model_info is not None else None,
+            )
+        )
         capabilities = (
             [_ProcessHistory(_compact_in_turn_history)] if _ProcessHistory is not None else None
         )
@@ -924,7 +1151,6 @@ class WorkbenchHarness:
             capabilities=capabilities,
         )
 
-        equipped_tools = _ALL_TOOLS if tools is None else tools
         if hasattr(agent, "tool_plain"):
             for tool_fn in equipped_tools:
                 agent.tool_plain(tool_fn)

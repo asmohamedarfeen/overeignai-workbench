@@ -44,4 +44,3 @@ class SandboxExecResult(BaseModel):
     network_mode: str = "none"
     duration_ms: int = 0
     image_cleaned: bool = False
-    duration_ms: int

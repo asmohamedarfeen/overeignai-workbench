@@ -1,5 +1,6 @@
 """Business logic for classifying requests and selecting local models."""
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,19 @@ _TASK_KEYWORDS: tuple[tuple[TaskType, tuple[str, ...]], ...] = (
     ),
     (
         "vision",
-        ("image", "screenshot", "diagram", "photo", "picture", "chart", "visual"),
+        (
+            "image",
+            "screenshot",
+            "diagram",
+            "photo",
+            "picture",
+            "chart",
+            "visual",
+            "schematic",
+            "p&id",
+            "blueprint",
+            "inspection photo",
+        ),
     ),
     (
         "coding",
@@ -64,6 +77,18 @@ _TASK_KEYWORDS: tuple[tuple[TaskType, tuple[str, ...]], ...] = (
             "pytest",
             "dockerfile",
             "algorithm",
+            "implement",
+            "bug",
+            "fix",
+            "patch",
+            "endpoint",
+            "script",
+            "bash",
+            "execute",
+            "compile",
+            "coding",
+            "class",
+            "module",
         ),
     ),
     (
@@ -72,7 +97,42 @@ _TASK_KEYWORDS: tuple[tuple[TaskType, tuple[str, ...]], ...] = (
     ),
     (
         "planning",
-        ("plan", "roadmap", "architecture", "strategy", "step-by-step", "workflow", "milestone"),
+        (
+            "plan",
+            "roadmap",
+            "architecture",
+            "strategy",
+            "step-by-step",
+            "workflow",
+            "milestone",
+            "research",
+            "investigate",
+            "deep dive",
+            "audit",
+            "review",
+            "analyze",
+            "analysis",
+            "compare",
+            "design",
+            "evaluate",
+            "benchmark",
+            "report",
+            "deliverable",
+            "docx",
+            "pptx",
+            "xlsx",
+            "pdf",
+            ".docx",
+            ".pptx",
+            ".xlsx",
+            ".pdf",
+            "slide deck",
+            "spreadsheet",
+            "presentation",
+            "sop",
+            "knowledge base",
+            "rag",
+        ),
     ),
 )
 
@@ -88,6 +148,38 @@ _OCR_IMAGE_KEYWORDS: tuple[str, ...] = (
 )
 
 
+@lru_cache(maxsize=256)
+def _compile_keyword_pattern(keyword: str) -> re.Pattern[str]:
+    """Compile a case-insensitive boundary-aware regex for *keyword*."""
+    parts = re.split(r"\s+", keyword)
+    pattern = r"\s+".join(re.escape(part) for part in parts)
+    if keyword[0].isalnum() or keyword[0] == "_":
+        pattern = r"(?<!\w)" + pattern
+    if keyword[-1].isalnum() or keyword[-1] == "_":
+        pattern = pattern + r"(?!\w)"
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def matches_keyword(text: str, keyword: str) -> bool:
+    """Return True when *keyword* appears in *text* respecting word boundaries.
+
+    Handles plain words (so ``"rag"`` does not match ``"paragraph"``),
+    multi-word phrases, and punctuation-bearing tokens (``.docx``, ``p&id``,
+    ``tl;dr``, ``c++``).
+
+    Args:
+        text: Input text to search.
+        keyword: Keyword or phrase to match.
+
+    Returns:
+        ``True`` if *keyword* matches as a standalone token or phrase in *text*.
+    """
+    normalized_kw = keyword.strip().lower()
+    if not text or not normalized_kw:
+        return False
+    return _compile_keyword_pattern(normalized_kw).search(text) is not None
+
+
 class ModelRouterService:
     """Selects the optimal local model from the SovereignAI model registry."""
 
@@ -99,16 +191,25 @@ class ModelRouterService:
         """
         resolved_path = Path(registry_path or get_settings().models_registry_path)
         self._registry_path = resolved_path
-        self._models: list[ModelInfo] = self._load_registry(resolved_path)
+        self._models, self._runtime = self._load_registry_data(resolved_path)
+        self._models_by_id: dict[str, ModelInfo] = {model.id: model for model in self._models}
 
     @staticmethod
-    def _load_registry(path: Path) -> list[ModelInfo]:
-        """Load and validate model entries from ``models.yaml``."""
+    def _load_registry_data(path: Path) -> tuple[list[ModelInfo], dict[str, Any]]:
+        """Load and validate model entries and runtime settings from ``models.yaml``."""
         if not path.exists():
             raise FileNotFoundError(f"Model registry not found at: {path}")
 
         with path.open("r", encoding="utf-8") as handle:
             raw_data: dict[str, Any] = yaml.safe_load(handle) or {}
+
+        raw_runtime = raw_data.get("runtime") or {}
+        runtime: dict[str, Any] = {
+            "provider": str(raw_runtime.get("provider", "ollama")),
+            "base_url": str(raw_runtime.get("base_url", get_settings().ollama_base_url)),
+            "max_loaded_models": int(raw_runtime.get("max_loaded_models", 2)),
+            "memory_budget_gb": float(raw_runtime.get("memory_budget_gb", 16.0)),
+        }
 
         raw_models = raw_data.get("models", [])
         if not raw_models:
@@ -118,21 +219,40 @@ class ModelRouterService:
         for entry in raw_models:
             role = str(entry.get("role", "general"))
             default_ctx = _DEFAULT_NUM_CTX_BY_ROLE.get(role, _DEFAULT_NUM_CTX)
+            raw_num_ctx = entry.get("num_ctx")
+            raw_template = entry.get("prompt_template")
+            raw_temperature = entry.get("temperature")
             models.append(
                 ModelInfo(
                     id=str(entry["id"]),
                     role=role,
                     capabilities=[str(cap) for cap in entry.get("capabilities", [])],
                     ram_gb=float(entry.get("ram_gb", 0.0)),
-                    num_ctx=int(entry.get("num_ctx", default_ctx)),
+                    num_ctx=int(raw_num_ctx) if raw_num_ctx is not None else default_ctx,
                     resident=bool(entry.get("resident", False)),
+                    supports_tools=bool(entry.get("supports_tools", True)),
+                    prompt_template=str(raw_template) if raw_template is not None else None,
+                    temperature=float(raw_temperature) if raw_temperature is not None else None,
                 )
             )
-        return models
+        return models, runtime
 
     def list_models(self) -> list[ModelInfo]:
         """Return all locally registered models."""
         return list(self._models)
+
+    def get_model_info(self, model_id: str) -> ModelInfo | None:
+        """Return registry metadata for *model_id*, or ``None`` if unregistered."""
+        return self._models_by_id.get(model_id)
+
+    def get_runtime_config(self) -> dict[str, Any]:
+        """Return a copy of the loaded runtime configuration from ``models.yaml``."""
+        return dict(self._runtime)
+
+    def get_preferred_model_id(self, task_type: TaskType) -> str:
+        """Return the preferred registered model ID for *task_type*."""
+        model, _ = self._pick_model(task_type)
+        return model.id
 
     def classify_task(self, request: RouteRequest) -> tuple[TaskType, str]:
         """Classify a route request into a ``TaskType`` with an explanation.
@@ -146,15 +266,15 @@ class ModelRouterService:
         if request.task_hint is not None:
             return request.task_hint, f"explicit task_hint='{request.task_hint}'"
 
-        normalized = request.prompt.lower()
+        prompt = request.prompt
 
         if request.has_image:
-            if any(kw in normalized for kw in _OCR_IMAGE_KEYWORDS):
+            if any(matches_keyword(prompt, kw) for kw in _OCR_IMAGE_KEYWORDS):
                 return "ocr", "image input paired with OCR/text-extraction intent"
             return "vision", "image input detected (has_image=True)"
 
         for task_type, keywords in _TASK_KEYWORDS:
-            matched = next((kw for kw in keywords if kw in normalized), None)
+            matched = next((kw for kw in keywords if matches_keyword(prompt, kw)), None)
             if matched is not None:
                 return task_type, f"matched keyword '{matched}' for {task_type}"
 
@@ -162,11 +282,9 @@ class ModelRouterService:
 
     def _pick_model(self, task_type: TaskType) -> tuple[ModelInfo, str]:
         """Select the best matching model from the registry for a ``TaskType``."""
-        by_id = {model.id: model for model in self._models}
-
         for preferred_id in _TASK_MODEL_PREFERENCES.get(task_type, ()):
-            if preferred_id in by_id:
-                model = by_id[preferred_id]
+            if preferred_id in self._models_by_id:
+                model = self._models_by_id[preferred_id]
                 residency = "resident" if model.resident else "on-demand"
                 return model, f"preferred {residency} model '{model.id}' for {task_type}"
 
@@ -208,6 +326,9 @@ class ModelRouterService:
             rationale=rationale,
             estimated_ram_gb=model.ram_gb,
             num_ctx=model.num_ctx,
+            supports_tools=model.supports_tools,
+            prompt_template=model.prompt_template,
+            temperature=model.temperature,
         )
 
 

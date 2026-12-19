@@ -1,13 +1,13 @@
 """Document generation module (DOCX, PPTX, XLSX, Markdown, JSON)."""
 
-from backend.app.modules.documents.api.routes import router
-from backend.app.modules.documents.schemas.document_schema import (
+from app.modules.documents.api.routes import router
+from app.modules.documents.schemas.document_schema import (
     DocumentFormat,
     DocumentSection,
     GenerateDocumentRequest,
     GenerateDocumentResponse,
 )
-from backend.app.modules.documents.service.document_service import (
+from app.modules.documents.service.document_service import (
     DocumentGeneratorService,
     get_document_service,
 )
