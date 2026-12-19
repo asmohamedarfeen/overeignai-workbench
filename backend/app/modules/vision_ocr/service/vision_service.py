@@ -40,13 +40,26 @@ _DEFAULT_VISION_SYSTEM_PROMPT = (
 )
 
 
-def _resolve_vision_config() -> tuple[str, int | None, float | None]:
+def _resolve_vision_config(
+    model_override: str | None = None,
+) -> tuple[str, int | None, float | None]:
     """Resolve vision model ID, num_ctx, and temperature from the model router."""
     try:
         from app.modules.router.schemas.router_schema import RouteRequest
         from app.modules.router.service.router_service import get_router_service
 
-        decision = get_router_service().select_model(
+        router = get_router_service()
+        if model_override:
+            info = router.get_model_info(model_override)
+            if info is not None:
+                return (
+                    info.id,
+                    info.num_ctx,
+                    info.temperature,
+                )
+            return model_override, None, None
+
+        decision = router.select_model(
             RouteRequest(
                 prompt="Analyze image for technical inspection",
                 task_hint="vision",
@@ -60,7 +73,7 @@ def _resolve_vision_config() -> tuple[str, int | None, float | None]:
         )
     except Exception as exc:
         logger.debug("Falling back to default vision config: %s", exc)
-        return _FALLBACK_VISION_MODEL, None, None
+        return model_override or _FALLBACK_VISION_MODEL, None, None
 
 
 def _get_vision_system_prompt() -> str:
@@ -74,7 +87,7 @@ def _get_vision_system_prompt() -> str:
 
 
 class VisionService:
-    """Async vision-language client for local Ollama (`qwen3.5:9b`)."""
+    """Async vision-language client for local Ollama (`qwen3.5:9b` / `qwen2.5vl:3b`)."""
 
     def __init__(
         self,
@@ -99,8 +112,10 @@ class VisionService:
         if not cleaned_prompt:
             raise ValueError("Prompt must not be empty")
 
-        router_model, num_ctx, temperature = _resolve_vision_config()
-        selected_model = model or self._default_model or router_model or _FALLBACK_VISION_MODEL
+        requested_model = model or self._default_model
+        selected_model, num_ctx, temperature = _resolve_vision_config(requested_model)
+        if not selected_model:
+            selected_model = _FALLBACK_VISION_MODEL
         mime_type = self._resolve_mime_type(filename, content_type)
         encoded_image = base64.b64encode(image_bytes).decode("ascii")
         data_url = f"data:{mime_type};base64,{encoded_image}"

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.modules.audit.service.audit_service import get_audit_service
@@ -481,3 +482,138 @@ def test_vision_service_rejects_empty_analysis_and_supports_tiff() -> None:
 
     assert VisionService._resolve_mime_type("scan.tif", None) == "image/tiff"
     assert VisionService._resolve_mime_type("scan.TIFF", None) == "image/tiff"
+
+
+def test_qwen25vl_registered_in_router_models_endpoint(client: TestClient) -> None:
+    """GET /api/v1/router/models exposes qwen2.5vl:3b with vision_fast metadata."""
+    response = client.get("/api/v1/router/models")
+    assert response.status_code == 200
+
+    models = {item["id"]: item for item in response.json()}
+    assert "qwen2.5vl:3b" in models
+    fast_vl = models["qwen2.5vl:3b"]
+    assert fast_vl["role"] == "vision_fast"
+    assert fast_vl["ram_gb"] == pytest.approx(3.2)
+    assert fast_vl["num_ctx"] == 8192
+    assert fast_vl["supports_tools"] is False
+    assert fast_vl["prompt_template"] == "qwen_vision"
+    assert fast_vl["temperature"] == pytest.approx(0.2)
+    assert {"vision", "inspection_photo", "image_ocr"} <= set(fast_vl["capabilities"])
+
+
+def test_router_get_fast_vision_model_id_keeps_default_vision_on_9b() -> None:
+    """get_fast_vision_model_id returns qwen2.5vl:3b while default vision stays qwen3.5:9b."""
+    router = ModelRouterService()
+    assert router.get_fast_vision_model_id() == "qwen2.5vl:3b"
+
+    decision = router.select_model(
+        RouteRequest(prompt="Inspect this P&ID diagram for valve labels.", has_image=True)
+    )
+    assert decision.model_id == "qwen3.5:9b"
+    assert decision.task_type == "vision"
+
+
+@pytest.mark.asyncio
+async def test_vision_service_uses_qwen25vl_registry_config_and_omits_reasoning_effort() -> None:
+    """Explicit model='qwen2.5vl:3b' sends num_ctx=8192, temp=0.2, and no reasoning_effort."""
+    jpeg_bytes = _make_synthetic_jpeg("navy")
+    captured_payload: dict[str, object] = {}
+
+    mock_response = MagicMock()
+    mock_response.raise_for_status.return_value = None
+    mock_response.json.return_value = {
+        "model": "qwen2.5vl:3b",
+        "choices": [{"message": {"content": "Solid navy square."}}],
+    }
+
+    async def _fake_post(url: str, json: dict[str, object]) -> MagicMock:
+        captured_payload.update(json)
+        return mock_response
+
+    mock_client = AsyncMock()
+    mock_client.post.side_effect = _fake_post
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
+
+    service = VisionService()
+    with patch(
+        "app.modules.vision_ocr.service.vision_service.httpx.AsyncClient",
+        return_value=mock_client,
+    ):
+        result = await service.analyze_image(
+            image_bytes=jpeg_bytes,
+            prompt="What color is this image?",
+            filename="navy.jpg",
+            model="qwen2.5vl:3b",
+        )
+
+    assert result.model == "qwen2.5vl:3b"
+    assert result.analysis == "Solid navy square."
+    assert captured_payload["model"] == "qwen2.5vl:3b"
+    assert captured_payload["options"] == {"num_ctx": 8192}
+    assert captured_payload["temperature"] == pytest.approx(0.2)
+    assert "reasoning_effort" not in captured_payload
+
+
+@pytest.mark.asyncio
+async def test_vision_analyze_tool_use_fast_model_switches_to_qwen25vl(tmp_path: Path) -> None:
+    """vision_analyze_tool(use_fast_model=True) invokes qwen2.5vl:3b with role='vision_fast'."""
+    img_path = tmp_path / "snap.jpg"
+    img_path.write_bytes(_make_synthetic_jpeg("teal"))
+
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
+    mock_vision = MagicMock()
+    mock_vision.analyze_image = AsyncMock(
+        return_value=VisionAnalyzeResponse(
+            model="qwen2.5vl:3b",
+            analysis="A solid teal square.",
+            image_filename=img_path.name,
+        )
+    )
+
+    events = []
+
+    async def _fake_run(
+        model_id: str,
+        prompt: str,
+        tools: list[object] | None = None,
+        system_prompt: str | None = None,
+        thinking: bool = False,
+        max_steps: int = 6,
+    ) -> str:
+        out = await vision_analyze_tool(
+            str(img_path),
+            prompt="what is it tell",
+            use_fast_model=True,
+        )
+        assert "teal square" in out
+        return out
+
+    with (
+        patch(
+            "app.modules.planner.service.harness_service.get_vision_service",
+            return_value=mock_vision,
+        ),
+        patch.object(harness, "run_agent_prompt", side_effect=_fake_run),
+    ):
+        async for ev in harness.stream_task(
+            TaskRequest(
+                prompt="what is it tell",
+                mode="build",
+                file_path=str(img_path),
+                workspace_path=str(tmp_path),
+            )
+        ):
+            events.append(ev)
+
+    assert mock_vision.analyze_image.await_args.kwargs["model"] == "qwen2.5vl:3b"
+    switched = [ev for ev in events if ev.event == "model_switched"]
+    assert any(
+        ev.data["from_model"] == "qwen3.5:9b"
+        and ev.data["to_model"] == "qwen2.5vl:3b"
+        and ev.data["role"] == "vision_fast"
+        for ev in switched
+    )
+    completed = next(ev for ev in events if ev.event == "task_completed")
+    assert "qwen2.5vl:3b" in completed.data["models_used"]

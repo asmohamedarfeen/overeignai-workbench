@@ -33,6 +33,7 @@ All models are registered declaratively in [models.yaml](file:///D:/harness/over
 | Model ID | Role | Quant | RAM | `num_ctx` | Tools | Prompt Template | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `qwen3.5:9b` | `general_reasoning` | `Q4_K_M` | 6.6 GB | `12288` | `true` | `qwen_orchestrator` / `qwen_vision` | Primary agent orchestrator, research/audit/plan runs, synthesis, multimodal vision/diagram/P&ID inspection |
+| `qwen2.5vl:3b` | `vision_fast` | `Q4_K_M` | 3.2 GB | `8192` | `false` | `qwen_vision` | Lightweight fast vision-language model for quick photo inspection and visual OCR fallback |
 | `qwen2.5-coder:7b` | `coding_specialist` | `Q4_K_M` | 4.7 GB | `8192` | `false` | `qwen_coder` | Tool-free coding specialist invoked via `delegate_coder_tool` for code generation, refactoring, and debugging |
 
 ### Why `qwen2.5-coder:7b` is Tool-Free Specialist-Delegated
@@ -73,6 +74,7 @@ OLLAMA_KV_CACHE_TYPE=q8_0
 OLLAMA_HOST=127.0.0.1:11434
 ```
 
+- Resident (`4.0 GB`) + `qwen2.5vl:3b` (`3.2 GB`) = **`7.2 GB` weights** for fast lightweight photo inspection.
 - Resident (`4.0 GB`) + `qwen3.5:9b` (`6.6 GB`) = **`10.6 GB` weights** (comfortably inside the 16 GB budget).
 - Dual-specialist peak (`qwen3.5:9b` + `qwen2.5-coder:7b` + OCR + embed) = **`12.0 GB` weights** (+ KV cache <= ~15 GB).
 - Always keep `OLLAMA_HOST=127.0.0.1:11434` for zero external egress.

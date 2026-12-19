@@ -28,7 +28,7 @@ _TASK_MODEL_PREFERENCES: dict[TaskType, tuple[str, ...]] = {
     "planning": ("qwen3.5:9b", "qwen3.5:4b"),
     "coding": ("qwen2.5-coder:7b",),
     "ocr": ("paddleocr",),
-    "vision": ("qwen3.5:9b", "qwen3.5:4b", "paddleocr"),
+    "vision": ("qwen3.5:9b", "qwen2.5vl:3b", "qwen3.5:4b", "paddleocr"),
     "embeddings": ("nomic-embed-text",),
 }
 
@@ -263,6 +263,13 @@ class ModelRouterService:
         """Return the preferred registered model ID for *task_type*."""
         model, _ = self._pick_model(task_type)
         return model.id
+
+    def get_fast_vision_model_id(self) -> str:
+        """Return the lightweight vision specialist ID (``vision_fast``) if registered."""
+        for model in self._models:
+            if model.role == "vision_fast" and "vision" in model.capabilities:
+                return model.id
+        return self.get_preferred_model_id("vision")
 
     def classify_task(self, request: RouteRequest) -> tuple[TaskType, str]:
         """Classify a route request into a ``TaskType`` with an explanation.

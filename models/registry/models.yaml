@@ -76,6 +76,22 @@ models:
       - image_ocr
       - inspection_photo
 
+  - id: "qwen2.5vl:3b"
+    role: "vision_fast"
+    description: "Lightweight on-demand vision-language model for fast photo inspection and visual OCR fallback"
+    provider: "ollama"
+    quantization: "Q4_K_M"
+    ram_gb: 3.2
+    num_ctx: 8192
+    supports_tools: false
+    prompt_template: "qwen_vision"
+    temperature: 0.2
+    resident: false
+    capabilities:
+      - vision
+      - inspection_photo
+      - image_ocr
+
   - id: "qwen2.5-coder:7b"
     role: "coding_specialist"
     description: "On-demand tool-free coding specialist delegated by the orchestrator for code generation, refactoring, and debugging (fits 24 GB unified memory budget)"

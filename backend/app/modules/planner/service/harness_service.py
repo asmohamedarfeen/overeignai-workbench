@@ -272,25 +272,36 @@ async def embed_text_tool(
 async def vision_analyze_tool(
     file_path: str,
     prompt: str = "Analyze this engineering image, scan, or diagram.",
+    use_fast_model: bool = False,
 ) -> str:
-    """Analyze a local image or diagram using qwen3.5:9b."""
+    """Analyze a local image with qwen3.5:9b (or lightweight qwen2.5vl:3b if use_fast_model)."""
     ctx = _active_delegation_ctx.get()
     path = Path(file_path)
     data = await asyncio.to_thread(path.read_bytes)
+    target_model: str | None = None
+    target_role = "general_reasoning"
+    if use_fast_model:
+        target_model = get_router_service().get_fast_vision_model_id()
+        target_role = "vision_fast"
     response = await get_vision_service().analyze_image(
         image_bytes=data,
         prompt=prompt,
         filename=path.name,
+        model=target_model,
     )
     if ctx is not None:
-        resolved_model = response.model or get_router_service().get_preferred_model_id("vision")
+        resolved_model = (
+            response.model
+            or target_model
+            or get_router_service().get_preferred_model_id("vision")
+        )
         active_model = str(ctx.get("active_model_id") or "")
         if active_model and active_model != resolved_model:
             await _emit_model_switch(
                 ctx,
                 from_model=active_model,
                 to_model=resolved_model,
-                role="general_reasoning",
+                role=target_role,
                 reason=f"Invoked local vision analysis ({resolved_model}) for {path.name}.",
             )
         else:
