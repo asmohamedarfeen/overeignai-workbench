@@ -242,10 +242,44 @@ function streamReducer(
               nextModelsUsed = ev.data.models_used;
               nextModelId = ev.data.models_used[ev.data.models_used.length - 1];
             }
+          } else {
+            const fallbackStatus = asString(ev.data.status) ?? "completed";
+            const fallbackOutput = asString(ev.data.final_output) ?? "";
+            const fallbackToolCalls = Array.isArray(ev.data.tool_calls)
+              ? (ev.data.tool_calls as ToolCallRecord[])
+              : nextToolCalls;
+            const fallbackModels = Array.isArray(ev.data.models_used)
+              ? (ev.data.models_used.filter((m): m is string => typeof m === "string"))
+              : nextModelsUsed;
+            const fallbackSessionId = asString(ev.data.session_id) ?? nextSessionId ?? "";
+            const fallbackTaskId = asString(ev.data.task_id) ?? nextTaskId ?? "";
+            nextResult = {
+              task_id: fallbackTaskId,
+              session_id: fallbackSessionId,
+              status: fallbackStatus,
+              mode: asAgentMode(ev.data.mode) ?? nextMode ?? "auto",
+              intent: asIntentKind(ev.data.intent) ?? nextIntent ?? "chat",
+              final_output: fallbackOutput,
+              tool_calls: fallbackToolCalls,
+              models_used: fallbackModels,
+              external_calls: asNumber(ev.data.external_calls) ?? 0,
+            };
+            nextToolCalls = fallbackToolCalls;
+            nextSessionId = fallbackSessionId || nextSessionId;
+            nextTaskId = fallbackTaskId || nextTaskId;
+            if (fallbackModels.length > 0) {
+              nextModelsUsed = fallbackModels;
+              nextModelId = fallbackModels[fallbackModels.length - 1];
+            }
           }
           break;
         case "task_error":
-          nextError = asString(ev.data.error) ?? "Task execution failed.";
+        case "error":
+          nextError =
+            asString(ev.data.error)?.trim() ||
+            asString(ev.data.message)?.trim() ||
+            asString(ev.data.detail)?.trim() ||
+            "Task execution failed.";
           nextStreaming = false;
           break;
         default:
@@ -341,15 +375,31 @@ export function useWorkbenchStream(): UseWorkbenchStreamReturn {
         : { history: undefined }),
     };
 
+    let sawTerminalEvent = false;
     try {
       await streamTask(payload, {
         signal: controller.signal,
         onEvent: (event) => {
+          if (
+            event.event === "task_completed" ||
+            event.event === "task_error" ||
+            event.event === "error"
+          ) {
+            sawTerminalEvent = true;
+          }
           dispatch({ type: "EVENT", payload: event });
         },
       });
       if (!controller.signal.aborted) {
-        dispatch({ type: "COMPLETE" });
+        if (sawTerminalEvent) {
+          dispatch({ type: "COMPLETE" });
+        } else {
+          dispatch({
+            type: "ERROR",
+            payload:
+              "Stream ended unexpectedly before the assistant completed its response.",
+          });
+        }
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {

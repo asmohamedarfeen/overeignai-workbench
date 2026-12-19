@@ -500,6 +500,12 @@ export function WorkbenchPage() {
     });
   };
 
+  const handleCancelStream = () => {
+    cancelStream();
+    streamingThreadRef.current = null;
+    setPreStreamModels([]);
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -700,8 +706,18 @@ export function WorkbenchPage() {
                   ) : (
                     !isLastAssistant &&
                     (msg.toolCalls?.length ?? 0) === 0 && (
-                      <p className="pl-8 text-xs italic text-slate-500">
-                        Stopped before response completed.
+                      <p
+                        className={
+                          isFailedMessage
+                            ? "ml-8 rounded-xl border border-rose-500/35 bg-rose-950/20 px-3.5 py-2.5 text-xs text-rose-200"
+                            : "pl-8 text-xs italic text-slate-500"
+                        }
+                      >
+                        {isFailedMessage
+                          ? "Task failed before producing a response."
+                          : msg.status === "completed"
+                            ? "Completed with no text output."
+                            : "Stopped before response completed."}
                       </p>
                     )
                   )}
@@ -865,7 +881,7 @@ export function WorkbenchPage() {
                 {isStreaming ? (
                   <button
                     type="button"
-                    onClick={cancelStream}
+                    onClick={handleCancelStream}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/25"
                   >
                     <Square className="h-3.5 w-3.5" />

@@ -617,3 +617,145 @@ async def test_vision_analyze_tool_use_fast_model_switches_to_qwen25vl(tmp_path:
     )
     completed = next(ev for ev in events if ev.event == "task_completed")
     assert "qwen2.5vl:3b" in completed.data["models_used"]
+
+
+@pytest.mark.asyncio
+async def test_precomputed_vision_context_uses_synthesis_without_tools(tmp_path: Path) -> None:
+    """Precomputed vision context with auto-filled prompt skips 14-tool EXPLORE loops."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
+    seen_calls: list[tuple[str, int]] = []
+
+    async def _fake_run(
+        model_id: str,
+        prompt: str,
+        tools: list[object] | None = None,
+        system_prompt: str | None = None,
+        thinking: bool = False,
+        max_steps: int = 6,
+    ) -> str:
+        seen_calls.append((model_id, len(tools or [])))
+        return "This photo shows a blue ceramic mug on a wooden desk."
+
+    vision_prompt = (
+        "Analyze attached file (587799656_test.jpg)\n\n"
+        "[Attached Vision Context (qwen3.5:9b): 587799656_test.jpg]\n"
+        "A blue ceramic mug on a wooden desk."
+    )
+    events = []
+    with patch.object(harness, "run_agent_prompt", side_effect=_fake_run):
+        async for ev in harness.stream_task(TaskRequest(prompt=vision_prompt, mode="auto")):
+            events.append(ev)
+
+    started = next(ev for ev in events if ev.event == "session_started")
+    assert started.data["profile"] == "synthesis"
+    assert started.data["model_id"] == "qwen3.5:9b"
+    assert seen_calls == [("qwen3.5:9b", 0)]
+
+    completed = next(ev for ev in events if ev.event == "task_completed")
+    assert completed.data["status"] == "completed"
+    assert "blue ceramic mug" in completed.data["final_output"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_prefix", "mode", "use_workspace"),
+    [
+        ("Create a report.docx from this", "auto", False),
+        ("Analyze this image", "build", False),
+        ("Analyze this image", "auto", True),
+    ],
+)
+async def test_precomputed_vision_context_keeps_tools_when_followup_needs_tools(
+    tmp_path: Path,
+    user_prefix: str,
+    mode: str,
+    use_workspace: bool,
+) -> None:
+    """Explicit tool followups, build mode, or workspace_path keep tools equipped."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
+    seen_tool_counts: list[int] = []
+
+    async def _fake_run(
+        model_id: str,
+        prompt: str,
+        tools: list[object] | None = None,
+        system_prompt: str | None = None,
+        thinking: bool = False,
+        max_steps: int = 6,
+    ) -> str:
+        seen_tool_counts.append(len(tools or []))
+        return "Done with tools."
+
+    prompt = (
+        f"{user_prefix}\n\n"
+        "[Attached Vision Context (qwen3.5:9b): 587799656_test.jpg]\n"
+        "Equipment tag PV-104B."
+    )
+    with patch.object(harness, "run_agent_prompt", side_effect=_fake_run):
+        result = await harness.run_task(
+            TaskRequest(
+                prompt=prompt,
+                mode=mode,  # type: ignore[arg-type]
+                workspace_path=str(tmp_path) if use_workspace else None,
+            )
+        )
+
+    assert result.status == "completed"
+    assert seen_tool_counts and seen_tool_counts[0] > 0
+
+
+@pytest.mark.asyncio
+async def test_empty_final_output_marks_task_failed_with_honest_message(tmp_path: Path) -> None:
+    """Blank model output marks status='failed' instead of persisting empty completed text."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
+
+    async def _fake_empty_run(
+        model_id: str,
+        prompt: str,
+        tools: list[object] | None = None,
+        system_prompt: str | None = None,
+        thinking: bool = False,
+        max_steps: int = 6,
+    ) -> str:
+        return "   \n  "
+
+    vision_prompt = (
+        "Analyze attached file (587799656_test.jpg)\n\n"
+        "[Attached Vision Context (qwen3.5:9b): 587799656_test.jpg]\n"
+        "A street scene at dusk."
+    )
+    with patch.object(harness, "run_agent_prompt", side_effect=_fake_empty_run):
+        result = await harness.run_task(TaskRequest(prompt=vision_prompt, mode="auto"))
+
+    assert result.status == "failed"
+    assert "returned an empty response" in result.final_output.lower()
+    assert "qwen3.5:9b" in result.final_output
+
+    session = repo.get_session(result.session_id)
+    assert session is not None
+    assert session.messages[-1].status == "failed"
+    assert "returned an empty response" in session.messages[-1].content.lower()
+
+
+def test_tasks_stream_emits_task_error_on_unhandled_exception(client: TestClient) -> None:
+    """POST /api/v1/tasks/stream emits event: task_error instead of dropping SSE silently."""
+    from app.modules.planner.service.harness_service import get_workbench_harness
+
+    async def _exploding_stream(_request: TaskRequest):
+        if False:  # pragma: no cover
+            yield None
+        raise RuntimeError("Simulated stream crash")
+
+    harness = get_workbench_harness()
+    with patch.object(harness, "stream_task", side_effect=_exploding_stream):
+        response = client.post(
+            "/api/v1/tasks/stream",
+            json={"prompt": "hello", "mode": "auto"},
+        )
+
+    assert response.status_code == 200
+    assert "event: task_error" in response.text
+    assert "Simulated stream crash" in response.text

@@ -6,6 +6,7 @@ import asyncio
 import functools
 import inspect
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Callable
 from contextvars import ContextVar, Token
@@ -36,7 +37,11 @@ from app.modules.planner.schemas.planner_schema import (
     TaskResult,
     ToolCallRecord,
 )
-from app.modules.planner.service.classifier import classify_task, is_image_path
+from app.modules.planner.service.classifier import (
+    classify_task,
+    has_vision_context,
+    is_image_path,
+)
 from app.modules.planner.service.prompt_builder import (
     AgentProfile,
     build_coder_system_prompt,
@@ -59,7 +64,7 @@ from app.modules.planner.service.workspace_tools import (
 from app.modules.rag.schemas.rag_schema import SearchRequest
 from app.modules.rag.service.rag_service import get_rag_service
 from app.modules.router.schemas.router_schema import RouteDecision, RouteRequest, TaskType
-from app.modules.router.service.router_service import get_router_service
+from app.modules.router.service.router_service import get_router_service, matches_keyword
 from app.modules.sandbox.schemas.sandbox_schema import SandboxExecRequest
 from app.modules.sandbox.service.sandbox_service import get_sandbox_service
 from app.modules.vision_ocr.service.embed_service import get_embedding_service
@@ -67,6 +72,7 @@ from app.modules.vision_ocr.service.ocr_service import get_ocr_service, is_low_s
 from app.modules.vision_ocr.service.vision_service import get_vision_service
 
 try:
+    os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
     from pydantic_ai import Agent
     from pydantic_ai.capabilities import ProcessHistory as _ProcessHistory
     from pydantic_ai.exceptions import UsageLimitExceeded as _UsageLimitExceeded
@@ -125,6 +131,66 @@ _TOOL_PHASES: dict[str, str] = {
 _active_delegation_ctx: ContextVar[dict[str, Any] | None] = ContextVar(
     "_active_delegation_ctx", default=None
 )
+
+
+_VISION_TOOL_FOLLOWUP_KEYWORDS: tuple[str, ...] = (
+    "docx",
+    ".docx",
+    "pptx",
+    ".pptx",
+    "xlsx",
+    ".xlsx",
+    "pdf",
+    ".pdf",
+    "report",
+    "deliverable",
+    "spreadsheet",
+    "presentation",
+    "slide deck",
+    "rag",
+    "knowledge base",
+    "sop",
+    "search",
+    "lookup",
+    "workspace",
+    "repo",
+    "repository",
+    "codebase",
+    "folder",
+    "directory",
+    "write file",
+    "edit file",
+    "create file",
+    "read file",
+    "list files",
+    "search files",
+    "sandbox",
+    "execute",
+    "python",
+    "typescript",
+    "javascript",
+    "sql",
+    "script",
+    "code",
+    "implement",
+    "refactor",
+    "debug",
+    "pytest",
+    "unit test",
+    "embed",
+    "embedding",
+    "vector",
+    "generate document",
+    "create document",
+    "export",
+)
+
+
+def _vision_followup_needs_tools(user_prefix: str) -> bool:
+    """Return True when the user's request alongside precomputed vision context needs tools."""
+    if not user_prefix or not user_prefix.strip():
+        return False
+    return any(matches_keyword(user_prefix, kw) for kw in _VISION_TOOL_FOLLOWUP_KEYWORDS)
 
 
 def _record_model_used(models_used: list[str], model_id: str) -> None:
@@ -919,6 +985,9 @@ class SessionLoop:
         has_file = req.file_path is not None
         has_image = is_image_path(req.file_path)
         has_workspace = bool(req.workspace_path and req.workspace_path.strip())
+        has_precomputed_vision = (
+            has_vision_context(req.prompt) and not has_file and not has_workspace
+        )
         intent, task_type = classify_task(
             req.prompt,
             req.mode,
@@ -927,10 +996,20 @@ class SessionLoop:
             file_path=req.file_path,
         )
         decision = self._select_model(req.prompt, intent, task_type, has_file=has_image)
+        user_prefix = req.prompt.split("[Attached Vision Context", 1)[0].strip()
+        needs_vision_synthesis_only = (
+            has_precomputed_vision
+            and req.mode != "build"
+            and not _vision_followup_needs_tools(user_prefix)
+        )
         profile: AgentProfile = (
             "chat"
             if intent == "chat"
-            else resolve_agent_profile(req.mode, decision.task_type, req.prompt)
+            else (
+                "synthesis"
+                if needs_vision_synthesis_only
+                else resolve_agent_profile(req.mode, decision.task_type, req.prompt)
+            )
         )
 
         get_audit_service().record_event(
@@ -1056,7 +1135,10 @@ class SessionLoop:
                 event_queue=event_queue,
                 active_model_id=decision.model_id,
             )
-            base_tools = _READ_ONLY_TOOLS if req.mode == "plan" else _ALL_TOOLS
+            if needs_vision_synthesis_only:
+                base_tools: list[Callable[..., Any]] = []
+            else:
+                base_tools = _READ_ONLY_TOOLS if req.mode == "plan" else _ALL_TOOLS
             wrapped_tools = [tracker.wrap(tool) for tool in base_tools]
             equipped_names = [tool.__name__ for tool in base_tools]
             system_prompt = build_system_prompt(
@@ -1215,11 +1297,19 @@ class SessionLoop:
                     await event_queue.put(None)
 
             agent_task = asyncio.create_task(_execute_agent())
-            while True:
-                queued_event = await event_queue.get()
-                if queued_event is None:
-                    break
-                yield queued_event
+            try:
+                while True:
+                    queued_event = await event_queue.get()
+                    if queued_event is None:
+                        break
+                    yield queued_event
+            finally:
+                if not agent_task.done():
+                    agent_task.cancel()
+                    try:
+                        await agent_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
 
             try:
                 final_output = await agent_task
@@ -1232,6 +1322,13 @@ class SessionLoop:
 
             tool_calls = tracker.records
             active_model = str(deleg_ctx["active_model_id"])
+
+        if status == "completed" and not (final_output or "").strip():
+            status = "failed"
+            final_output = (
+                f"Model '{active_model}' returned an empty response. Please try again."
+            )
+            _logger.warning(f"Task {task_id} completed with empty output from {active_model}")
 
         repo.append_message(
             session_id=session_id,

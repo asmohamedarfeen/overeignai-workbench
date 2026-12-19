@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Annotated
@@ -9,6 +10,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 
+from app.core.logging import get_logger
 from app.modules.planner.repository.session_repository import (
     SessionRepository,
     get_session_repository,
@@ -25,6 +27,7 @@ from app.modules.planner.service.harness_service import (
     get_workbench_harness,
 )
 
+_logger = get_logger(__name__)
 tasks_router = APIRouter(prefix="/api/v1/tasks", tags=["tasks"])
 sessions_router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 
@@ -57,9 +60,16 @@ async def stream_task(
     """Stream SessionLoop execution events as Server-Sent Events (SSE)."""
 
     async def event_generator() -> AsyncIterator[str]:
-        async for step_event in harness.stream_task(request):
-            payload = json.dumps(step_event.data, default=str)
-            yield f"event: {step_event.event}\ndata: {payload}\n\n"
+        try:
+            async for step_event in harness.stream_task(request):
+                payload = json.dumps(step_event.data, default=str)
+                yield f"event: {step_event.event}\ndata: {payload}\n\n"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _logger.exception("Unhandled error while streaming task")
+            payload = json.dumps({"error": str(exc)}, default=str)
+            yield f"event: task_error\ndata: {payload}\n\n"
 
     return StreamingResponse(
         event_generator(),

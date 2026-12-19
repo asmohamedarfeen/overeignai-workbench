@@ -324,6 +324,11 @@ def _looks_like_visual_query(prompt: str) -> bool:
     return len(normalized.split()) <= 4 and not _has_agent_signal(prompt)
 
 
+def has_vision_context(prompt: str) -> bool:
+    """Return True when *prompt* already embeds precomputed ``[Attached Vision Context]``."""
+    return bool(_ATTACHED_VISION_IMAGE_CONTEXT_RE.search(prompt))
+
+
 def _has_empty_ocr_image_context(prompt: str) -> bool:
     """Return True when prompt embeds an attached-image OCR block with no usable text."""
     match = _ATTACHED_OCR_IMAGE_CONTEXT_RE.search(prompt)
