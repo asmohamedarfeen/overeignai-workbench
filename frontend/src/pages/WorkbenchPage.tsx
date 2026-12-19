@@ -17,10 +17,8 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Eye,
   FolderOpen,
   Paperclip,
-  ScanText,
   Sparkles,
   Square,
   User,
@@ -61,6 +59,21 @@ function isLowSignalOcrText(text: string): boolean {
   }
   const alnumCount = (trimmed.match(/[\p{L}\p{N}]/gu) ?? []).length;
   return alnumCount < 3;
+}
+
+function shouldPreferVision(prompt: string): boolean {
+  const trimmed = prompt.trim();
+  if (!trimmed) {
+    return true;
+  }
+  const explicitOcr =
+    /\b(ocr|extract\s+text|read\s+(the\s+)?text|transcribe|copy\s+(the\s+)?text|get\s+(the\s+)?text)\b/i;
+  if (explicitOcr.test(trimmed)) {
+    return false;
+  }
+  const visualQuery =
+    /\b(what\s+(is|are|does)|describe|explain|identify|look\s+at|show(s|ing)?|tell\s+me\s+about|photo|picture|image|diagram|chart|p&id|schematic|colou?r|object|person|scene|visual)\b/i;
+  return visualQuery.test(trimmed);
 }
 
 function createMessageId(prefix: string): string {
@@ -253,7 +266,6 @@ export function WorkbenchPage() {
   const [agentMode, setAgentMode] = useState<AgentMode>("auto");
   const [thinkingEnabled, setThinkingEnabled] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [visionMode, setVisionMode] = useState<"ocr" | "vision">("ocr");
   const [analyzingFile, setAnalyzingFile] = useState(false);
   const [analyzingStatus, setAnalyzingStatus] = useState<string | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
@@ -394,8 +406,18 @@ export function WorkbenchPage() {
     if (selectedFile) {
       setAnalyzingFile(true);
       try {
-        if (visionMode === "ocr") {
-          setAnalyzingStatus("Running local OCR...");
+        if (shouldPreferVision(trimmed)) {
+          setAnalyzingStatus("Auto-detected visual query — running local Vision...");
+          const visionRes = await analyzeVision(
+            selectedFile,
+            trimmed || "Analyze this image and extract key information.",
+          );
+          if (visionRes.model?.trim()) {
+            attachmentModels.push(visionRes.model.trim());
+          }
+          enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
+        } else {
+          setAnalyzingStatus("Auto-detecting text — running local OCR...");
           let extracted = "";
           let ocrFailed = false;
           try {
@@ -425,16 +447,6 @@ export function WorkbenchPage() {
             }
             enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
           }
-        } else {
-          setAnalyzingStatus("Running local Vision...");
-          const visionRes = await analyzeVision(
-            selectedFile,
-            trimmed || "Analyze this image and extract key information.",
-          );
-          if (visionRes.model?.trim()) {
-            attachmentModels.push(visionRes.model.trim());
-          }
-          enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
         }
       } catch (err) {
         setAttachmentError(
@@ -752,30 +764,9 @@ export function WorkbenchPage() {
               </div>
 
               <div className="flex items-center gap-2">
-                <div className="flex rounded-md border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setVisionMode("ocr")}
-                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
-                      visionMode === "ocr"
-                        ? "bg-cyan-500/20 text-cyan-300"
-                        : "text-slate-400"
-                    }`}
-                  >
-                    <ScanText className="h-3 w-3" /> OCR
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVisionMode("vision")}
-                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
-                      visionMode === "vision"
-                        ? "bg-cyan-500/20 text-cyan-300"
-                        : "text-slate-400"
-                    }`}
-                  >
-                    <Eye className="h-3 w-3" /> Vision
-                  </button>
-                </div>
+                <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[11px] text-cyan-300">
+                  Auto (OCR / Vision)
+                </span>
 
                 <button
                   type="button"
@@ -865,7 +856,7 @@ export function WorkbenchPage() {
                 </label>
                 {analyzingFile && (
                   <span className="text-[11px] text-amber-300">
-                    {analyzingStatus ?? `Running local ${visionMode.toUpperCase()}...`}
+                    {analyzingStatus ?? "Auto-detecting OCR / Vision..."}
                   </span>
                 )}
               </div>
