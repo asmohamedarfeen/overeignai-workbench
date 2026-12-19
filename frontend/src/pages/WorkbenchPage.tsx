@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type DragEvent,
   type KeyboardEvent,
 } from "react";
 import {
@@ -51,6 +52,43 @@ const STARTER_PROMPTS = [
   "Write a FastAPI health check endpoint",
   "Summarize our air-gapped architecture and local model routing",
 ] as const;
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|gif|tiff?)$/i;
+const PDF_EXT_RE = /\.pdf$/i;
+const TEXT_EXT_RE =
+  /\.(txt|md|markdown|csv|tsv|json|ya?ml|xml|html?|css|scss|less|js|jsx|mjs|cjs|ts|tsx|py|java|c|cpp|h|hpp|cs|go|rs|rb|php|sql|log|ini|cfg|conf|toml|env|sh|bash|zsh|ps1|bat|cmd|svg)$/i;
+const MAX_TEXT_FILE_BYTES = 100_000;
+
+function isImageFile(file: File): boolean {
+  return file.type.startsWith("image/") || IMAGE_EXT_RE.test(file.name);
+}
+
+function isPdfFile(file: File): boolean {
+  return file.type === "application/pdf" || PDF_EXT_RE.test(file.name);
+}
+
+function isTextFile(file: File): boolean {
+  return (
+    file.type.startsWith("text/") ||
+    file.type === "application/json" ||
+    file.type === "application/xml" ||
+    file.type === "application/javascript" ||
+    TEXT_EXT_RE.test(file.name)
+  );
+}
+
+function getAttachmentBadge(file: File): string {
+  if (isImageFile(file)) {
+    return "Auto (OCR / Vision)";
+  }
+  if (isPdfFile(file)) {
+    return "PDF OCR";
+  }
+  if (isTextFile(file)) {
+    return "Text Context";
+  }
+  return "Unsupported File";
+}
 
 function isLowSignalOcrText(text: string): boolean {
   const trimmed = text.trim();
@@ -266,6 +304,7 @@ export function WorkbenchPage() {
   const [agentMode, setAgentMode] = useState<AgentMode>("auto");
   const [thinkingEnabled, setThinkingEnabled] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const [analyzingFile, setAnalyzingFile] = useState(false);
   const [analyzingStatus, setAnalyzingStatus] = useState<string | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
@@ -274,6 +313,7 @@ export function WorkbenchPage() {
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const streamingThreadRef = useRef<string | null>(null);
 
@@ -384,6 +424,45 @@ export function WorkbenchPage() {
     setAttachmentError(null);
   };
 
+  const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.dataTransfer.types.includes("Files")) {
+      return;
+    }
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer.types.includes("Files")) {
+      e.dataTransfer.dropEffect = "copy";
+    }
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragging(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    const dropped = e.dataTransfer.files?.[0] ?? null;
+    if (dropped) {
+      setSelectedFile(dropped);
+      setAttachmentError(null);
+    }
+  };
+
   const clearAttachment = () => {
     setSelectedFile(null);
     setAttachmentError(null);
@@ -406,38 +485,9 @@ export function WorkbenchPage() {
     if (selectedFile) {
       setAnalyzingFile(true);
       try {
-        if (shouldPreferVision(trimmed)) {
-          setAnalyzingStatus("Auto-detected visual query — running local Vision...");
-          const visionRes = await analyzeVision(
-            selectedFile,
-            trimmed || "Analyze this image and extract key information.",
-          );
-          if (visionRes.model?.trim()) {
-            attachmentModels.push(visionRes.model.trim());
-          }
-          enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
-        } else {
-          setAnalyzingStatus("Auto-detecting text — running local OCR...");
-          let extracted = "";
-          let ocrFailed = false;
-          try {
-            const ocrRes = await extractOcr(selectedFile);
-            extracted = ocrRes.text.trim();
-            if (ocrRes.engine?.trim()) {
-              attachmentModels.push(ocrRes.engine.trim());
-            }
-          } catch {
-            ocrFailed = true;
-          }
-
-          if (!ocrFailed && !isLowSignalOcrText(extracted)) {
-            enrichedPrompt = `${enrichedPrompt}\n\n[Attached OCR Context: ${selectedFile.name}]\n${extracted}`;
-          } else {
-            setAnalyzingStatus(
-              ocrFailed
-                ? "OCR unavailable — running local Vision..."
-                : "No readable text detected by OCR — running local Vision...",
-            );
+        if (isImageFile(selectedFile)) {
+          if (shouldPreferVision(trimmed)) {
+            setAnalyzingStatus("Auto-detected visual query — running local Vision...");
             const visionRes = await analyzeVision(
               selectedFile,
               trimmed || "Analyze this image and extract key information.",
@@ -446,11 +496,67 @@ export function WorkbenchPage() {
               attachmentModels.push(visionRes.model.trim());
             }
             enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
+          } else {
+            setAnalyzingStatus("Auto-detecting text — running local OCR...");
+            let extracted = "";
+            let ocrFailed = false;
+            try {
+              const ocrRes = await extractOcr(selectedFile);
+              extracted = ocrRes.text.trim();
+              if (ocrRes.engine?.trim()) {
+                attachmentModels.push(ocrRes.engine.trim());
+              }
+            } catch {
+              ocrFailed = true;
+            }
+
+            if (!ocrFailed && !isLowSignalOcrText(extracted)) {
+              enrichedPrompt = `${enrichedPrompt}\n\n[Attached OCR Context: ${selectedFile.name}]\n${extracted}`;
+            } else {
+              setAnalyzingStatus(
+                ocrFailed
+                  ? "OCR unavailable — running local Vision..."
+                  : "No readable text detected by OCR — running local Vision...",
+              );
+              const visionRes = await analyzeVision(
+                selectedFile,
+                trimmed || "Analyze this image and extract key information.",
+              );
+              if (visionRes.model?.trim()) {
+                attachmentModels.push(visionRes.model.trim());
+              }
+              enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
+            }
           }
+        } else if (isPdfFile(selectedFile)) {
+          setAnalyzingStatus("Extracting text from PDF with local OCR...");
+          const ocrRes = await extractOcr(selectedFile);
+          const extracted = ocrRes.text.trim();
+          if (ocrRes.engine?.trim()) {
+            attachmentModels.push(ocrRes.engine.trim());
+          }
+          if (!extracted) {
+            setAttachmentError(`No readable text could be extracted from "${selectedFile.name}".`);
+            return;
+          }
+          enrichedPrompt = `${enrichedPrompt}\n\n[Attached OCR Context: ${selectedFile.name}]\n${extracted}`;
+        } else if (isTextFile(selectedFile)) {
+          setAnalyzingStatus("Reading local file...");
+          const rawContent = await selectedFile.text();
+          const truncated = rawContent.length > MAX_TEXT_FILE_BYTES;
+          const content = truncated
+            ? `${rawContent.slice(0, MAX_TEXT_FILE_BYTES)}\n\n[...truncated at ${MAX_TEXT_FILE_BYTES} characters...]`
+            : rawContent;
+          enrichedPrompt = `${enrichedPrompt}\n\n[Attached File Context: ${selectedFile.name}]\n${content}`;
+        } else {
+          setAttachmentError(
+            `Unsupported file type for "${selectedFile.name}". Drop an image, PDF, or text/code file.`,
+          );
+          return;
         }
       } catch (err) {
         setAttachmentError(
-          err instanceof Error ? err.message : "Failed to process attached image.",
+          err instanceof Error ? err.message : "Failed to process attached file.",
         );
         return;
       } finally {
@@ -516,7 +622,26 @@ export function WorkbenchPage() {
   const messages = activeThread?.messages ?? [];
 
   return (
-    <div className="-m-4 flex h-[calc(100vh-3.5rem)] flex-col lg:-m-6">
+    <div
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative -m-4 flex h-[calc(100vh-3.5rem)] flex-col lg:-m-6"
+    >
+      {isDragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[#060913]/80 backdrop-blur-sm">
+          <div className="flex flex-col items-center gap-2 rounded-2xl border-2 border-dashed border-cyan-400/80 bg-[#0b1120]/95 px-10 py-8 text-center shadow-2xl">
+            <Paperclip className="h-8 w-8 text-cyan-400" />
+            <p className="text-sm font-semibold text-slate-100">
+              Drop any file to attach
+            </p>
+            <p className="text-xs text-slate-400">
+              Images (Auto OCR / Vision), PDFs, and text or code files
+            </p>
+          </div>
+        </div>
+      )}
       <div className="flex-1 overflow-y-auto px-4 py-6">
         <div className="mx-auto max-w-3xl space-y-6">
           {messages.length === 0 ? (
@@ -781,7 +906,7 @@ export function WorkbenchPage() {
 
               <div className="flex items-center gap-2">
                 <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[11px] text-cyan-300">
-                  Auto (OCR / Vision)
+                  {getAttachmentBadge(selectedFile)}
                 </span>
 
                 <button
@@ -861,11 +986,10 @@ export function WorkbenchPage() {
 
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-700 hover:text-slate-100">
                   <Paperclip className="h-3.5 w-3.5 text-cyan-400" />
-                  <span>Attach Image</span>
+                  <span>Attach File</span>
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/*"
                     onChange={handleFileChange}
                     className="hidden"
                   />
