@@ -27,6 +27,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { MarkdownContent } from "../components/MarkdownContent";
 import { ModelBadge } from "../components/ModelBadge";
 import { StepTimeline } from "../components/StepTimeline";
 import { useWorkbenchStream } from "../hooks/useWorkbenchStream";
@@ -53,42 +54,13 @@ const STARTER_PROMPTS = [
   "Summarize our air-gapped architecture and local model routing",
 ] as const;
 
-interface ContentBlock {
-  type: "text" | "code";
-  content: string;
-  language?: string;
-}
-
-function parseMessageBlocks(raw: string): ContentBlock[] {
-  const blocks: ContentBlock[] = [];
-  const regex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null = regex.exec(raw);
-
-  while (match !== null) {
-    if (match.index > lastIndex) {
-      const text = raw.slice(lastIndex, match.index).trim();
-      if (text) {
-        blocks.push({ type: "text", content: text });
-      }
-    }
-    blocks.push({
-      type: "code",
-      language: match[1] || "text",
-      content: match[2].replace(/\n$/, ""),
-    });
-    lastIndex = regex.lastIndex;
-    match = regex.exec(raw);
+function isLowSignalOcrText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return true;
   }
-
-  if (lastIndex < raw.length) {
-    const tail = raw.slice(lastIndex).trim();
-    if (tail) {
-      blocks.push({ type: "text", content: tail });
-    }
-  }
-
-  return blocks.length > 0 ? blocks : [{ type: "text", content: raw }];
+  const alnumCount = (trimmed.match(/[\p{L}\p{N}]/gu) ?? []).length;
+  return alnumCount < 3;
 }
 
 function createMessageId(prefix: string): string {
@@ -159,48 +131,6 @@ function getContextBadges(
     pushUnique(taskType);
   }
   return badges;
-}
-
-function CodeBlock({ code, language }: { code: string; language?: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(code);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard may be unavailable in restricted contexts.
-    }
-  };
-
-  return (
-    <div className="my-2 overflow-hidden rounded-xl border border-slate-800 bg-slate-950">
-      <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-3 py-1.5 text-[11px] text-slate-400">
-        <span className="font-mono uppercase tracking-wider">{language || "code"}</span>
-        <button
-          type="button"
-          onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
-        >
-          {copied ? (
-            <>
-              <Check className="h-3 w-3 text-emerald-400" />
-              <span className="text-emerald-400">Copied</span>
-            </>
-          ) : (
-            <>
-              <Copy className="h-3 w-3" />
-              <span>Copy</span>
-            </>
-          )}
-        </button>
-      </div>
-      <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-slate-200">
-        <code>{code}</code>
-      </pre>
-    </div>
-  );
 }
 
 function CopyResponseButton({ text }: { text: string }) {
@@ -325,6 +255,7 @@ export function WorkbenchPage() {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [visionMode, setVisionMode] = useState<"ocr" | "vision">("ocr");
   const [analyzingFile, setAnalyzingFile] = useState(false);
+  const [analyzingStatus, setAnalyzingStatus] = useState<string | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [showFolderInput, setShowFolderInput] = useState(false);
   const [preStreamModels, setPreStreamModels] = useState<string[]>([]);
@@ -464,13 +395,38 @@ export function WorkbenchPage() {
       setAnalyzingFile(true);
       try {
         if (visionMode === "ocr") {
-          const ocrRes = await extractOcr(selectedFile);
-          const extracted = ocrRes.text.trim() || "(No text detected)";
-          if (ocrRes.engine?.trim()) {
-            attachmentModels.push(ocrRes.engine.trim());
+          setAnalyzingStatus("Running local OCR...");
+          let extracted = "";
+          let ocrFailed = false;
+          try {
+            const ocrRes = await extractOcr(selectedFile);
+            extracted = ocrRes.text.trim();
+            if (ocrRes.engine?.trim()) {
+              attachmentModels.push(ocrRes.engine.trim());
+            }
+          } catch {
+            ocrFailed = true;
           }
-          enrichedPrompt = `${enrichedPrompt}\n\n[Attached OCR Context: ${selectedFile.name}]\n${extracted}`;
+
+          if (!ocrFailed && !isLowSignalOcrText(extracted)) {
+            enrichedPrompt = `${enrichedPrompt}\n\n[Attached OCR Context: ${selectedFile.name}]\n${extracted}`;
+          } else {
+            setAnalyzingStatus(
+              ocrFailed
+                ? "OCR unavailable — running local Vision..."
+                : "No readable text detected by OCR — running local Vision...",
+            );
+            const visionRes = await analyzeVision(
+              selectedFile,
+              trimmed || "Analyze this image and extract key information.",
+            );
+            if (visionRes.model?.trim()) {
+              attachmentModels.push(visionRes.model.trim());
+            }
+            enrichedPrompt = `${enrichedPrompt}\n\n[Attached Vision Context (${visionRes.model}): ${selectedFile.name}]\n${visionRes.analysis}`;
+          }
         } else {
+          setAnalyzingStatus("Running local Vision...");
           const visionRes = await analyzeVision(
             selectedFile,
             trimmed || "Analyze this image and extract key information.",
@@ -484,10 +440,10 @@ export function WorkbenchPage() {
         setAttachmentError(
           err instanceof Error ? err.message : "Failed to process attached image.",
         );
-        setAnalyzingFile(false);
         return;
       } finally {
         setAnalyzingFile(false);
+        setAnalyzingStatus(null);
       }
     }
 
@@ -607,7 +563,7 @@ export function WorkbenchPage() {
                 );
               }
 
-              const blocks = msg.content ? parseMessageBlocks(msg.content) : [];
+              const hasContent = msg.content.trim().length > 0;
               const isFailedMessage = msg.status === "failed";
               const displayModels = isLastAssistant
                 ? mergeModelChains(
@@ -685,7 +641,7 @@ export function WorkbenchPage() {
                         activeModelId={activeModelId}
                       />
                     ) : (
-                      blocks.length === 0 && (
+                      !hasContent && (
                         <div
                           title={activeRationale ?? undefined}
                           className="flex flex-wrap items-center gap-2 pl-8 text-xs text-slate-400"
@@ -720,31 +676,15 @@ export function WorkbenchPage() {
                     )
                   )}
 
-                  {blocks.length > 0 ? (
-                    <div
+                  {hasContent ? (
+                    <MarkdownContent
+                      content={msg.content}
                       className={
                         isFailedMessage
-                          ? "ml-8 space-y-2 rounded-xl border border-rose-500/35 bg-rose-950/20 px-3.5 py-2.5 text-sm leading-relaxed text-rose-200"
-                          : "space-y-2 pl-8 text-sm leading-relaxed text-slate-200"
+                          ? "ml-8 rounded-xl border border-rose-500/35 bg-rose-950/20 px-3.5 py-2.5 text-rose-200"
+                          : "pl-8 text-slate-200"
                       }
-                    >
-                      {blocks.map((block, blockIdx) =>
-                        block.type === "code" ? (
-                          <CodeBlock
-                            key={`${msg.id}-code-${blockIdx}`}
-                            code={block.content}
-                            language={block.language}
-                          />
-                        ) : (
-                          <p
-                            key={`${msg.id}-text-${blockIdx}`}
-                            className="whitespace-pre-wrap"
-                          >
-                            {block.content}
-                          </p>
-                        ),
-                      )}
-                    </div>
+                    />
                   ) : (
                     !isLastAssistant &&
                     (msg.toolCalls?.length ?? 0) === 0 && (
@@ -925,7 +865,7 @@ export function WorkbenchPage() {
                 </label>
                 {analyzingFile && (
                   <span className="text-[11px] text-amber-300">
-                    Running local {visionMode.toUpperCase()}...
+                    {analyzingStatus ?? `Running local ${visionMode.toUpperCase()}...`}
                   </span>
                 )}
               </div>

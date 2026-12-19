@@ -63,7 +63,7 @@ from app.modules.router.service.router_service import get_router_service
 from app.modules.sandbox.schemas.sandbox_schema import SandboxExecRequest
 from app.modules.sandbox.service.sandbox_service import get_sandbox_service
 from app.modules.vision_ocr.service.embed_service import get_embedding_service
-from app.modules.vision_ocr.service.ocr_service import get_ocr_service
+from app.modules.vision_ocr.service.ocr_service import get_ocr_service, is_low_signal_ocr_text
 from app.modules.vision_ocr.service.vision_service import get_vision_service
 
 try:
@@ -133,10 +133,127 @@ def _record_model_used(models_used: list[str], model_id: str) -> None:
         models_used.append(model_id)
 
 
+async def _emit_model_switch(
+    ctx: dict[str, Any] | None,
+    *,
+    from_model: str,
+    to_model: str,
+    role: str,
+    reason: str,
+) -> None:
+    """Record *to_model* in session ``models_used`` and emit a ``model_switched`` event."""
+    if ctx is None:
+        return
+    models_used: list[str] = ctx["models_used"]
+    event_queue: asyncio.Queue[StepEvent | None] = ctx["event_queue"]
+    _record_model_used(models_used, to_model)
+    await event_queue.put(
+        StepEvent(
+            event="model_switched",
+            data={
+                "task_id": ctx.get("task_id"),
+                "session_id": ctx.get("session_id"),
+                "from_model": from_model,
+                "to_model": to_model,
+                "role": role,
+                "reason": reason,
+            },
+        )
+    )
+
+
 async def ocr_extract_tool(file_path: str) -> str:
-    """Extract text from a local image or scanned document using PaddleOCR."""
+    """Extract text from a local image or document using PaddleOCR, with vision fallback."""
+    ctx = _active_delegation_ctx.get()
+    if ctx is not None:
+        _record_model_used(ctx["models_used"], "paddleocr")
+
     ocr_response = await asyncio.to_thread(get_ocr_service().extract_from_path, file_path)
-    return ocr_response.text or "(no text detected)"
+    if not is_low_signal_ocr_text(ocr_response.text, ocr_response.blocks):
+        return ocr_response.text
+
+    if not is_image_path(file_path):
+        return "(no text detected in document by PaddleOCR)"
+
+    path = Path(file_path)
+    minimal_text = ocr_response.text.strip()
+    vision_model_id = get_router_service().get_preferred_model_id("vision")
+    user_prompt = str(ctx.get("user_prompt") or "").strip() if ctx is not None else ""
+    fallback_prompt = (
+        user_prompt
+        or "Describe and analyze what is shown in this image, "
+        "including visible objects and any readable text."
+    )
+    await _emit_model_switch(
+        ctx,
+        from_model="paddleocr",
+        to_model=vision_model_id,
+        role="general_reasoning",
+        reason=(
+            "PaddleOCR returned empty or low-signal text; "
+            f"falling back to local vision analysis ({vision_model_id})."
+        ),
+    )
+    try:
+        data = await asyncio.to_thread(path.read_bytes)
+        vision_response = await get_vision_service().analyze_image(
+            image_bytes=data,
+            prompt=fallback_prompt,
+            filename=path.name,
+        )
+    except Exception as exc:
+        _logger.warning(
+            "Vision fallback (%s) failed after low-signal OCR on %s: %s",
+            vision_model_id,
+            path.name,
+            exc,
+        )
+        if ctx is not None:
+            get_audit_service().record_event(
+                action="vision_fallback_after_ocr",
+                module="planner",
+                actor="workbench_harness",
+                status="error",
+                details={
+                    "task_id": ctx.get("task_id"),
+                    "session_id": ctx.get("session_id"),
+                    "filename": path.name,
+                    "vision_model": vision_model_id,
+                    "error": str(exc),
+                },
+            )
+        return (
+            f"PaddleOCR detected no readable text in '{path.name}', "
+            f"and automatic vision analysis ({vision_model_id}) failed: {exc}"
+        )
+
+    resolved_model = vision_response.model or vision_model_id
+    if ctx is not None:
+        _record_model_used(ctx["models_used"], resolved_model)
+        get_audit_service().record_event(
+            action="vision_fallback_after_ocr",
+            module="planner",
+            actor="workbench_harness",
+            status="success",
+            details={
+                "task_id": ctx.get("task_id"),
+                "session_id": ctx.get("session_id"),
+                "filename": path.name,
+                "vision_model": resolved_model,
+                "ocr_text_length": len(minimal_text),
+            },
+        )
+    if minimal_text:
+        return (
+            f"[Visual analysis via {resolved_model} "
+            f"(PaddleOCR returned minimal/low-signal text: {minimal_text!r})]\n"
+            f"{vision_response.analysis}"
+        )
+    return (
+        f"[Visual analysis via {resolved_model} "
+        f"(PaddleOCR detected no readable text)]\n"
+        f"{vision_response.analysis}"
+    )
 
 
 async def embed_text_tool(
@@ -157,6 +274,7 @@ async def vision_analyze_tool(
     prompt: str = "Analyze this engineering image, scan, or diagram.",
 ) -> str:
     """Analyze a local image or diagram using qwen3.5:9b."""
+    ctx = _active_delegation_ctx.get()
     path = Path(file_path)
     data = await asyncio.to_thread(path.read_bytes)
     response = await get_vision_service().analyze_image(
@@ -164,6 +282,19 @@ async def vision_analyze_tool(
         prompt=prompt,
         filename=path.name,
     )
+    if ctx is not None:
+        resolved_model = response.model or get_router_service().get_preferred_model_id("vision")
+        active_model = str(ctx.get("active_model_id") or "")
+        if active_model and active_model != resolved_model:
+            await _emit_model_switch(
+                ctx,
+                from_model=active_model,
+                to_model=resolved_model,
+                role="general_reasoning",
+                reason=f"Invoked local vision analysis ({resolved_model}) for {path.name}.",
+            )
+        else:
+            _record_model_used(ctx["models_used"], resolved_model)
     return response.analysis
 
 
@@ -488,10 +619,18 @@ def _format_prompt_with_context(
         )
 
     if file_path:
-        parts.append(
-            f"Attached local file: {file_path}\n"
-            "Inspect, OCR, or analyze this file with the appropriate local tool if needed."
-        )
+        if is_image_path(file_path):
+            parts.append(
+                f"Attached local image: {file_path}\n"
+                "Use vision_analyze_tool to inspect this image visually (or ocr_extract_tool "
+                "when only verbatim text extraction is requested; it automatically falls back "
+                "to visual analysis if OCR finds no readable text)."
+            )
+        else:
+            parts.append(
+                f"Attached local file: {file_path}\n"
+                "Inspect, OCR, or analyze this file with the appropriate local tool if needed."
+            )
 
     parts.append(prompt)
     return "\n\n".join(parts)
@@ -965,6 +1104,7 @@ class SessionLoop:
                 "active_model_id": decision.model_id,
                 "models_used": models_used,
                 "event_queue": event_queue,
+                "user_prompt": req.prompt,
             }
 
             async def _execute_agent() -> str:

@@ -147,6 +147,16 @@ _OCR_IMAGE_KEYWORDS: tuple[str, ...] = (
     "transcribe",
 )
 
+_ATTACHMENT_CONTEXT_HEADER_RE = re.compile(
+    r"\[Attached\s+(?:OCR|Vision)\s+Context(?:\s*\([^)]*\))?:\s*[^\]]*\]",
+    re.IGNORECASE,
+)
+
+
+def _strip_attachment_context_headers(prompt: str) -> str:
+    """Remove synthetic attachment context bracket headers before keyword routing."""
+    return _ATTACHMENT_CONTEXT_HEADER_RE.sub(" ", prompt)
+
 
 @lru_cache(maxsize=256)
 def _compile_keyword_pattern(keyword: str) -> re.Pattern[str]:
@@ -266,7 +276,7 @@ class ModelRouterService:
         if request.task_hint is not None:
             return request.task_hint, f"explicit task_hint='{request.task_hint}'"
 
-        prompt = request.prompt
+        prompt = _strip_attachment_context_headers(request.prompt)
 
         if request.has_image:
             if any(matches_keyword(prompt, kw) for kw in _OCR_IMAGE_KEYWORDS):

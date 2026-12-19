@@ -23,6 +23,8 @@ _EXTENSION_MIME_MAP: dict[str, str] = {
     ".webp": "image/webp",
     ".gif": "image/gif",
     ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
 }
 
 
@@ -188,11 +190,17 @@ class VisionService:
             if isinstance(first, dict):
                 message = first.get("message")
                 if isinstance(message, dict) and isinstance(message.get("content"), str):
-                    return message["content"]
+                    content = message["content"].strip()
+                    if not content:
+                        raise ValueError("Vision model returned an empty analysis")
+                    return content
 
         message = data.get("message")
         if isinstance(message, dict) and isinstance(message.get("content"), str):
-            return message["content"]
+            content = message["content"].strip()
+            if not content:
+                raise ValueError("Vision model returned an empty analysis")
+            return content
 
         raise ValueError("Unexpected vision response format from local Ollama")
 

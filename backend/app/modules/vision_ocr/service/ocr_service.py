@@ -6,6 +6,7 @@ import logging
 import os
 import tempfile
 import threading
+from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,35 @@ def _parse_ocr_result(raw_result: Any) -> list[OCRTextBlock]:
 def _clamp_confidence(score: float) -> float:
     """Clamp confidence score into [0.0, 1.0]."""
     return max(0.0, min(1.0, score))
+
+
+_EMPTY_OCR_MARKERS: frozenset[str] = frozenset(
+    {
+        "(no text detected)",
+        "no text detected",
+        "(no text detected in document by paddleocr)",
+    }
+)
+
+
+def is_low_signal_ocr_text(
+    text: str | None,
+    blocks: Sequence[OCRTextBlock] | None = None,
+) -> bool:
+    """Return True when OCR output is empty, placeholder-only, or too noisy to answer a query."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if stripped.lower() in _EMPTY_OCR_MARKERS:
+        return True
+    alnum_count = sum(ch.isalnum() for ch in stripped)
+    if alnum_count < 3:
+        return True
+    if blocks:
+        avg_confidence = sum(block.confidence for block in blocks) / len(blocks)
+        if avg_confidence < 0.35 and alnum_count < 15:
+            return True
+    return False
 
 
 class OCRService:

@@ -226,6 +226,77 @@ _AGENT_KEYWORDS: tuple[str, ...] = (
     "what did i",
 )
 
+_IMAGE_EXT_GROUP = r"(?:png|jpg|jpeg|webp|bmp|tif|tiff|gif)"
+
+_TERSE_VISUAL_QUERY_PHRASES: tuple[str, ...] = (
+    "what is it",
+    "what is this",
+    "what is that",
+    "whats it",
+    "whats this",
+    "whats that",
+    "what's it",
+    "what's this",
+    "what's that",
+    "what does it show",
+    "what does this show",
+    "tell me about",
+    "tell me what",
+    "describe",
+    "identify",
+    "explain",
+    "analyze",
+    "analyse",
+    "look at",
+    "check this",
+    "check it",
+)
+
+_NON_IMAGE_FILE_HINT_KEYWORDS: tuple[str, ...] = (
+    "pdf",
+    ".pdf",
+    "docx",
+    ".docx",
+    "pptx",
+    ".pptx",
+    "xlsx",
+    ".xlsx",
+    "csv",
+    ".csv",
+    "json",
+    ".json",
+    "yaml",
+    ".yaml",
+    "python",
+    "typescript",
+    "javascript",
+    "sql",
+    "code",
+    "script",
+    "module",
+    "function",
+    "class",
+    "repo",
+    "repository",
+    "markdown",
+    "readme",
+    "embed",
+    "embedding",
+    "rag",
+    "log",
+    "logs",
+)
+
+_ATTACHED_OCR_IMAGE_CONTEXT_RE = re.compile(
+    rf"\[Attached\s+OCR\s+Context:\s*[^\]]+\.{_IMAGE_EXT_GROUP}\s*\]\s*(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_ATTACHED_VISION_IMAGE_CONTEXT_RE = re.compile(
+    rf"\[Attached\s+Vision\s+Context\s*\([^)]*\):\s*[^\]]+\.{_IMAGE_EXT_GROUP}\s*\]",
+    re.IGNORECASE,
+)
+
 _FILE_PATH_PATTERN = re.compile(
     r"(?:^|\s)(?:[A-Za-z]:[/\\][\w./\\-]+|/[\w./-]+|[\w.-]+\."
     r"(?:py|ts|tsx|js|pdf|png|jpg|jpeg|docx|pptx|xlsx|csv|json|yaml|yml|md))(?:\s|$)"
@@ -237,6 +308,33 @@ def is_image_path(file_path: str | None) -> bool:
     if not file_path or not file_path.strip():
         return False
     return Path(file_path.strip()).suffix.lower() in _IMAGE_EXTENSIONS
+
+
+def _looks_like_visual_query(prompt: str) -> bool:
+    """Return True when an untyped attachment prompt looks like a visual query."""
+    if any(matches_keyword(prompt, kw) for kw in _IMAGE_SIGNAL_KEYWORDS):
+        return True
+    if any(matches_keyword(prompt, kw) for kw in _NON_IMAGE_FILE_HINT_KEYWORDS):
+        return False
+    normalized = " ".join(prompt.strip().lower().split()).rstrip("?!.,;:")
+    if not normalized:
+        return True
+    if any(phrase in normalized for phrase in _TERSE_VISUAL_QUERY_PHRASES):
+        return True
+    return len(normalized.split()) <= 4 and not _has_agent_signal(prompt)
+
+
+def _has_empty_ocr_image_context(prompt: str) -> bool:
+    """Return True when prompt embeds an attached-image OCR block with no usable text."""
+    match = _ATTACHED_OCR_IMAGE_CONTEXT_RE.search(prompt)
+    if not match:
+        return False
+    ocr_body = match.group(1).strip()
+    if not ocr_body:
+        return True
+    if ocr_body.lower() in {"(no text detected)", "no text detected"}:
+        return True
+    return sum(ch.isalnum() for ch in ocr_body) < 3
 
 
 def _has_agent_signal(prompt: str) -> bool:
@@ -287,11 +385,17 @@ def classify_task(
     if file_path is not None and file_path.strip():
         has_image = is_image_path(file_path)
     elif has_file:
-        has_image = any(matches_keyword(prompt, kw) for kw in _IMAGE_SIGNAL_KEYWORDS)
+        has_image = _looks_like_visual_query(prompt)
     else:
         has_image = False
 
     effective_has_file = has_file or bool(file_path and file_path.strip())
+
+    # Legacy/enriched prompts may carry an attached-image OCR/Vision marker without file_path.
+    if not effective_has_file and (
+        _has_empty_ocr_image_context(prompt) or _ATTACHED_VISION_IMAGE_CONTEXT_RE.search(prompt)
+    ):
+        return ("agent", "vision")
 
     if mode in ("build", "plan") or effective_has_file or has_workspace:
         task_type, _ = router.classify_task(RouteRequest(prompt=prompt, has_image=has_image))

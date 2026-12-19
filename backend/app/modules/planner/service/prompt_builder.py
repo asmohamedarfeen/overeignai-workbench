@@ -53,11 +53,14 @@ _TASK_ADDENDA: dict[str, str] = {
     ),
     "ocr": (
         "Task focus (ocr): Run `ocr_extract_tool` on the exact attached file path before "
-        "summarizing; mark illegible text explicitly."
+        "summarizing; mark illegible text explicitly. If the attachment is an image and OCR "
+        "returns empty or minimal text while `vision_analyze_tool` is equipped, call "
+        "`vision_analyze_tool` immediately instead of stopping or asking the user."
     ),
     "vision": (
-        "Task focus (vision): Run `vision_analyze_tool` on the exact attached image path; "
-        "never invent unreadable labels or values."
+        "Task focus (vision): Run `vision_analyze_tool` on the exact attached image path and "
+        "answer the user's question directly from what is visible; never invent unreadable "
+        "labels or values, volunteer a self-intro bio, or ask whether to analyze it visually."
     ),
     "documents": (
         "Task focus (documents): Verify required schema, sections, and source facts before "
@@ -96,6 +99,7 @@ _BUILD_ACTION_RE = re.compile(
 )
 
 _INSTRUCTION_CANDIDATES: tuple[str, ...] = ("AGENTS.md", "CONTEXT.md")
+_IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
 _TRUNCATION_SUFFIX = "\n... [truncated]"
 
 
@@ -254,10 +258,18 @@ def build_system_prompt(
     if profile != "chat":
         sections.append(load_template("agents", profile))
 
-    if profile != "chat" and task_type:
-        addendum = _TASK_ADDENDA.get(task_type.strip().lower())
+    if profile != "chat":
+        task_norm = (task_type or "").strip().lower()
+        addendum = _TASK_ADDENDA.get(task_norm) if task_norm else None
         if addendum:
             sections.append(addendum)
+        if (
+            file_path
+            and task_norm not in ("ocr", "vision")
+            and Path(file_path.strip()).suffix.lower() in _IMAGE_EXTENSIONS
+            and "vision_analyze_tool" in tool_names
+        ):
+            sections.append(_TASK_ADDENDA["vision"])
 
     sections.append(
         _format_environment_block(
