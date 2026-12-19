@@ -222,25 +222,12 @@ async def delegate_coder_tool(
     if context.strip():
         coder_prompt = f"{coder_prompt}\n\nRelevant Code / Context:\n{context.strip()}"
 
+    from_model = ""
     if ctx is not None:
         from_model = str(ctx.get("active_model_id") or "")
         models_used: list[str] = ctx["models_used"]
         event_queue: asyncio.Queue[StepEvent | None] = ctx["event_queue"]
         _record_model_used(models_used, coder_model_id)
-        get_audit_service().record_event(
-            action="specialist_delegated",
-            module="planner",
-            actor="workbench_harness",
-            status="success",
-            details={
-                "task_id": ctx.get("task_id"),
-                "session_id": ctx.get("session_id"),
-                "from_model": from_model,
-                "to_model": coder_model_id,
-                "role": decision.role,
-                "language": language,
-            },
-        )
         await event_queue.put(
             StepEvent(
                 event="model_switched",
@@ -263,13 +250,45 @@ async def delegate_coder_tool(
             system_prompt=coder_system_prompt,
             thinking=False,
         )
-        return output
     except Exception as exc:
         _logger.warning(f"Coding specialist {coder_model_id} failed: {exc}")
-        return (
+        if ctx is not None:
+            get_audit_service().record_event(
+                action="specialist_delegated",
+                module="planner",
+                actor="workbench_harness",
+                status="error",
+                details={
+                    "task_id": ctx.get("task_id"),
+                    "session_id": ctx.get("session_id"),
+                    "from_model": from_model,
+                    "to_model": coder_model_id,
+                    "role": decision.role,
+                    "language": language,
+                    "error": str(exc),
+                },
+            )
+        raise RuntimeError(
             f"Coding specialist ({coder_model_id}) unavailable: {exc}. "
             "Proceed directly with your own implementation and verify it with tools."
+        ) from exc
+
+    if ctx is not None:
+        get_audit_service().record_event(
+            action="specialist_delegated",
+            module="planner",
+            actor="workbench_harness",
+            status="success",
+            details={
+                "task_id": ctx.get("task_id"),
+                "session_id": ctx.get("session_id"),
+                "from_model": from_model,
+                "to_model": coder_model_id,
+                "role": decision.role,
+                "language": language,
+            },
         )
+    return output
 
 
 _READ_ONLY_TOOLS: list[Callable[..., Any]] = [
@@ -811,6 +830,7 @@ class SessionLoop:
         final_output = ""
         tool_calls: list[ToolCallRecord] = []
         models_used: list[str] = [decision.model_id]
+        active_model = decision.model_id
 
         if intent == "chat":
             chat_system_prompt = build_system_prompt(
@@ -854,11 +874,13 @@ class SessionLoop:
                     )
                     try:
                         _record_model_used(models_used, "qwen3.5:4b")
+                        active_model = "qwen3.5:4b"
                         fb_prompt = build_system_prompt(
                             model_id="qwen3.5:4b",
                             profile="chat",
                             tool_names=(),
                             task_type=decision.task_type,
+                            prompt_template="qwen_fast",
                             role="router_planner",
                         )
                         final_output = await self._harness.run_agent_prompt(
@@ -936,17 +958,18 @@ class SessionLoop:
                     thinking=req.thinking,
                 )
 
+            deleg_ctx: dict[str, Any] = {
+                "harness": self._harness,
+                "task_id": task_id,
+                "session_id": session_id,
+                "active_model_id": decision.model_id,
+                "models_used": models_used,
+                "event_queue": event_queue,
+            }
+
             async def _execute_agent() -> str:
                 ws_token = set_active_workspace(req.workspace_path)
                 sess_tokens = set_active_session(session_id, repo)
-                deleg_ctx: dict[str, Any] = {
-                    "harness": self._harness,
-                    "task_id": task_id,
-                    "session_id": session_id,
-                    "active_model_id": decision.model_id,
-                    "models_used": models_used,
-                    "event_queue": event_queue,
-                }
                 deleg_token: Token[dict[str, Any] | None] = _active_delegation_ctx.set(deleg_ctx)
                 try:
                     try:
@@ -973,8 +996,9 @@ class SessionLoop:
                             return await _synthesize_from_progress(decision.model_id)
                         if decision.model_id == "qwen3.5:4b":
                             raise
+                        prev_model = str(deleg_ctx["active_model_id"])
                         _logger.warning(
-                            f"Agent model {decision.model_id} failed ({exc}); "
+                            f"Agent model {prev_model} failed ({exc}); "
                             "falling back to qwen3.5:4b with preserved progress"
                         )
                         _record_model_used(models_used, "qwen3.5:4b")
@@ -986,10 +1010,10 @@ class SessionLoop:
                                 data={
                                     "task_id": task_id,
                                     "session_id": session_id,
-                                    "from_model": decision.model_id,
+                                    "from_model": prev_model,
                                     "to_model": "qwen3.5:4b",
                                     "role": "router_planner",
-                                    "reason": f"Fallback after {decision.model_id} error: {exc}",
+                                    "reason": f"Fallback after {prev_model} error: {exc}",
                                 },
                             )
                         )
@@ -1012,6 +1036,7 @@ class SessionLoop:
                             workspace_path=req.workspace_path,
                             file_path=req.file_path,
                             task_type=decision.task_type,
+                            prompt_template="qwen_fast",
                             role="router_planner",
                             max_steps=req.max_steps,
                         )
@@ -1055,8 +1080,8 @@ class SessionLoop:
                 _logger.warning(f"Agent task {task_id} failed: {exc}")
 
             tool_calls = tracker.records
+            active_model = str(deleg_ctx["active_model_id"])
 
-        active_model = models_used[-1]
         repo.append_message(
             session_id=session_id,
             role="assistant",
@@ -1064,6 +1089,9 @@ class SessionLoop:
             model_id=active_model,
             intent=intent,
             tool_calls=tool_calls,
+            mode=req.mode,
+            models_used=models_used,
+            status=status,
         )
 
         get_audit_service().record_event(

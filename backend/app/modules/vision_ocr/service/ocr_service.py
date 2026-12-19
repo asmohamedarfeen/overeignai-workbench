@@ -101,7 +101,7 @@ class OCRService:
                         )
         return self._engine
 
-    def extract_from_path(self, file_path: str) -> OCRResponse:
+    def extract_from_path(self, file_path: str, filename: str | None = None) -> OCRResponse:
         """Run OCR on an image or document file at the given path."""
         path = Path(file_path)
         if not path.is_file():
@@ -124,7 +124,7 @@ class OCRService:
                 module="vision_ocr",
                 status="success",
                 details={
-                    "filename": path.name,
+                    "filename": filename or path.name,
                     "engine": "paddleocr",
                     "blocks_count": len(blocks),
                     "text_length": len(full_text),
@@ -149,7 +149,7 @@ class OCRService:
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
                 tmp_file.write(data)
                 tmp_path = tmp_file.name
-            return self.extract_from_path(tmp_path)
+            return self.extract_from_path(tmp_path, filename=filename)
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.unlink(tmp_path)

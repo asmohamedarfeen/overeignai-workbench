@@ -7,8 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi.testclient import TestClient
-
 from app.modules.planner.repository.session_repository import SessionRepository
 from app.modules.planner.schemas.planner_schema import TaskRequest
 from app.modules.planner.service.classifier import classify_task
@@ -16,6 +14,7 @@ from app.modules.planner.service.harness_service import (
     WorkbenchHarness,
     get_workbench_harness,
 )
+from fastapi.testclient import TestClient
 
 
 def test_health_endpoint(client: TestClient) -> None:
@@ -267,6 +266,10 @@ async def test_rolling_session_memory_compacts_older_turns(tmp_path: Path) -> No
 
 def test_compact_in_turn_history_bounds_context() -> None:
     """In-turn history compaction keeps older tool loops safely under 8192 tokens."""
+    from app.modules.planner.service.harness_service import (
+        _compact_in_turn_history,
+        _estimate_message_chars,
+    )
     from pydantic_ai.messages import (
         ModelRequest,
         ModelResponse,
@@ -274,11 +277,6 @@ def test_compact_in_turn_history_bounds_context() -> None:
         ToolCallPart,
         ToolReturnPart,
         UserPromptPart,
-    )
-
-    from app.modules.planner.service.harness_service import (
-        _compact_in_turn_history,
-        _estimate_message_chars,
     )
 
     messages: list[object] = [ModelRequest(parts=[UserPromptPart(content="Inspect D:\\company")])]

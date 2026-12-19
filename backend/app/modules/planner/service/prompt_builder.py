@@ -225,10 +225,7 @@ def _format_environment_block(
             unique_tools.append(cleaned)
 
     if unique_tools:
-        lines.append("- Equipped tools:")
-        for name in unique_tools:
-            desc = TOOL_DESCRIPTIONS.get(name, "Local workspace tool.")
-            lines.append(f"  - {name}: {desc}")
+        lines.append(f"- Equipped tools: {', '.join(unique_tools)}")
     else:
         lines.append("- Equipped tools: none (direct response only)")
 

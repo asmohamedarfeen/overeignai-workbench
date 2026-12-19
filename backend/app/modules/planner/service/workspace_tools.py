@@ -242,11 +242,11 @@ async def write_file_tool(
         raise FileExistsError(f"File already exists and overwrite=False: {target}")
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    target.write_text(content, encoding="utf-8", newline="\n")
     return {
         "status": "written",
         "file_path": str(target),
-        "bytes": len(content.encode("utf-8")),
+        "bytes": target.stat().st_size,
     }
 
 
@@ -329,7 +329,11 @@ async def run_workspace_command_tool(
     if not cleaned:
         raise ValueError("Command must not be empty.")
 
-    cwd = _ACTIVE_WORKSPACE.get() or Path.cwd()
+    cwd = _ACTIVE_WORKSPACE.get()
+    if cwd is None:
+        raise ValueError(
+            "No active workspace bound. Specify workspace_path before running workspace commands."
+        )
     timeout = max(1, min(timeout_seconds, 120))
     try:
         completed = await asyncio.to_thread(

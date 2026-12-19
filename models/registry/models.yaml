@@ -43,7 +43,7 @@ models:
 
   - id: "paddleocr"
     role: "ocr"
-    description: "Resident local OCR engine (PaddleOCR PP-OCRv4)"
+    description: "Resident local OCR engine (PaddleOCR PP-OCRv4/v6)"
     provider: "local_paddle"
     quantization: "fp32"
     ram_gb: 0.4

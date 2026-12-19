@@ -86,24 +86,71 @@ class EmbeddingService:
         if num_ctx:
             payload["options"] = {"num_ctx": int(num_ctx)}
 
-        async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
-            response = await client.post(url, json=payload)
-            response.raise_for_status()
-            data = response.json()
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+                response = await client.post(url, json=payload)
+                response.raise_for_status()
+                data = response.json()
 
-        embeddings = self._extract_embeddings(data)
+            embeddings = self._extract_embeddings(data)
+        except Exception as exc:
+            self._record_audit(
+                status="error",
+                model=resolved_model,
+                texts_count=len(texts),
+                dimensions=0,
+                error=str(exc)[:200],
+            )
+            raise
+
         dimensions = len(embeddings[0]) if embeddings else 0
+        output_model = str(data.get("model") or resolved_model)
         logger.info(
             "Generated %d embeddings via %s (dim=%d)",
             len(embeddings),
             resolved_model,
             dimensions,
         )
+        self._record_audit(
+            status="success",
+            model=output_model,
+            texts_count=len(texts),
+            dimensions=dimensions,
+        )
         return EmbedResponse(
-            model=str(data.get("model") or resolved_model),
+            model=output_model,
             dimensions=dimensions,
             embeddings=embeddings,
         )
+
+    @staticmethod
+    def _record_audit(
+        *,
+        status: str,
+        model: str,
+        texts_count: int,
+        dimensions: int,
+        error: str | None = None,
+    ) -> None:
+        """Record a best-effort local audit event for embedding generation."""
+        try:
+            from app.modules.audit.service.audit_service import get_audit_service
+
+            details: dict[str, Any] = {
+                "model": model,
+                "texts_count": texts_count,
+                "dimensions": dimensions,
+            }
+            if error is not None:
+                details["error"] = error
+            get_audit_service().record_event(
+                action="embeddings_generated",
+                module="vision_ocr",
+                status=status,
+                details=details,
+            )
+        except Exception as exc:
+            logger.debug("Skipped embeddings audit event: %s", exc)
 
     @staticmethod
     def _extract_embeddings(data: dict[str, Any]) -> list[list[float]]:

@@ -45,7 +45,7 @@ async def extract_text(
 
     filename = file.filename or "upload.png"
     try:
-        return await run_in_threadpool(ocr_service.extract_from_bytes, data, filename)
+        return await run_in_threadpool(ocr_service.extract_from_bytes, data, filename=filename)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

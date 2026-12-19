@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from app.modules.planner.repository.session_repository import SessionRepository
 from app.modules.planner.service.workspace_tools import (
     edit_file_tool,

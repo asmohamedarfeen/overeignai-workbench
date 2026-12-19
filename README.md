@@ -18,12 +18,13 @@ SovereignAI Workbench is a local-first, air-gapped multi-agent enterprise AI wor
 The model registry ([models/registry/models.yaml](models/registry/models.yaml)) is tuned for a 24 GB Unified Memory Apple Silicon Mac (`OLLAMA_MAX_LOADED_MODELS=2`, ~16 GB memory budget). Pull the configured models:
 
 ```bash
-ollama pull qwen3:4b            # Resident router & planner (2.6 GB)
+ollama pull qwen3.5:4b          # Resident router, planner & multimodal fast path (3.3 GB)
 ollama pull nomic-embed-text    # Resident local embeddings for hybrid RAG (0.3 GB)
-ollama pull qwen3:8b            # On-demand general reasoning (5.2 GB)
-ollama pull qwen2.5-coder:14b   # On-demand coding specialist (9.0 GB)
-ollama pull qwen2.5vl:7b        # On-demand vision-language specialist (6.0 GB)
+ollama pull qwen3.5:9b          # On-demand reasoning & vision/diagram analysis (6.6 GB)
+ollama pull qwen2.5-coder:7b    # On-demand tool-free coding specialist (4.7 GB)
 ```
+
+*(OCR uses `paddleocr` locally via Python/PaddleOCR PP-OCRv4/v6 — no Ollama pull required.)*
 
 Verify Ollama is running and models are available:
 

@@ -207,6 +207,14 @@ async def test_delegate_coder_tool_invokes_coder_tool_free_and_emits_switch(
     assert tool_rec["phase"] == "specialist"
     assert tool_rec["duration_ms"] >= 0
 
+    session = repo.get_session(completed.data["session_id"])
+    assert session is not None
+    assistant_msg = session.messages[-1]
+    assert assistant_msg.model_id == "qwen3.5:9b"
+    assert assistant_msg.models_used == ["qwen3.5:9b", "qwen2.5-coder:7b"]
+    assert assistant_msg.mode == "build"
+    assert assistant_msg.status == "completed"
+
 
 @pytest.mark.asyncio
 async def test_plan_mode_does_not_equip_delegate_coder_tool(tmp_path: Path) -> None:
@@ -284,3 +292,193 @@ def test_rag_ingest_file_preserves_original_filename(client: TestClient) -> None
     _, kwargs = mock_rag.ingest_file.call_args
     assert kwargs["title"] == "safety_sop.md"
     assert kwargs["source"] == "safety_sop.md"
+
+
+def test_session_repository_persists_metadata_and_migrates_legacy_db(tmp_path: Path) -> None:
+    """SessionRepository migrates legacy messages tables and roundtrips mode/models/status."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                model_id TEXT,
+                intent TEXT,
+                tool_calls_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
+            ("s1", "Legacy", "auto", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
+        )
+        conn.execute(
+            "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "m1",
+                "s1",
+                "assistant",
+                "old message",
+                "qwen3.5:4b",
+                "chat",
+                "[]",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+
+    repo = SessionRepository(db_path=db_path)
+    appended = repo.append_message(
+        session_id="s1",
+        role="assistant",
+        content="delegated run failed after retry",
+        model_id="qwen3.5:9b",
+        intent="agent",
+        mode="build",
+        models_used=["qwen3.5:9b", "qwen2.5-coder:7b"],
+        status="failed",
+    )
+    assert appended.mode == "build"
+    assert appended.models_used == ["qwen3.5:9b", "qwen2.5-coder:7b"]
+    assert appended.status == "failed"
+
+    detail = repo.get_session("s1")
+    assert detail is not None
+    assert len(detail.messages) == 2
+
+    legacy_msg = detail.messages[0]
+    assert legacy_msg.mode is None
+    assert legacy_msg.models_used == []
+    assert legacy_msg.status is None
+
+    reloaded = detail.messages[1]
+    assert reloaded.mode == "build"
+    assert reloaded.models_used == ["qwen3.5:9b", "qwen2.5-coder:7b"]
+    assert reloaded.status == "failed"
+
+    hits = repo.search_messages("s1", "delegated run")
+    assert len(hits) == 1
+    assert hits[0].mode == "build"
+    assert hits[0].models_used == ["qwen3.5:9b", "qwen2.5-coder:7b"]
+    assert hits[0].status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_delegate_coder_tool_failure_records_failed_status_and_error_audit(
+    tmp_path: Path,
+) -> None:
+    """When qwen2.5-coder:7b fails, tool status is 'failed' and audit status is 'error'."""
+    repo = SessionRepository(db_path=tmp_path / "workbench.db")
+    harness = WorkbenchHarness(session_repo=repo)
+    captured_tool_return: list[str] = []
+
+    async def _fake_run(
+        model_id: str,
+        prompt: str,
+        tools: list[object] | None = None,
+        system_prompt: str | None = None,
+        thinking: bool = False,
+        max_steps: int = 6,
+    ) -> str:
+        if model_id == "qwen3.5:9b" and tools:
+            coder_tool = next(t for t in tools if t.__name__ == "delegate_coder_tool")
+            res = await coder_tool(
+                task="Write a validator function",
+                context="Validate port range.",
+                language="python",
+            )
+            captured_tool_return.append(res)
+            return "Handled specialist failure directly."
+        if model_id == "qwen2.5-coder:7b":
+            raise RuntimeError("coder model unavailable")
+        return "unexpected"
+
+    audit_service = get_audit_service()
+    with (
+        patch.object(harness, "run_agent_prompt", side_effect=_fake_run),
+        patch.object(audit_service, "record_event", wraps=audit_service.record_event) as mock_audit,
+    ):
+        result = await harness.run_task(
+            TaskRequest(
+                prompt="Implement a Python validator in the workspace",
+                mode="build",
+                workspace_path=str(tmp_path),
+            )
+        )
+
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].tool_name == "delegate_coder_tool"
+    assert result.tool_calls[0].status == "failed"
+    assert captured_tool_return and "Proceed directly" in captured_tool_return[0]
+
+    delegation_audits = [
+        call.kwargs
+        for call in mock_audit.call_args_list
+        if call.kwargs.get("action") == "specialist_delegated"
+    ]
+    assert len(delegation_audits) == 1
+    assert delegation_audits[0]["status"] == "error"
+    assert "coder model unavailable" in delegation_audits[0]["details"]["error"]
+
+    session = repo.get_session(result.session_id)
+    assert session is not None
+    assistant_msg = session.messages[-1]
+    assert assistant_msg.model_id == "qwen3.5:9b"
+    assert assistant_msg.models_used == ["qwen3.5:9b", "qwen2.5-coder:7b"]
+    assert assistant_msg.mode == "build"
+    assert assistant_msg.status == "completed"
+
+
+def test_short_dev_prompts_route_to_agent_and_casual_to_chat() -> None:
+    """Short developer action prompts route to agent while casual chat stays in chat."""
+    for prompt in (
+        "Run tests",
+        "Write tests",
+        "Edit README",
+        "Read config",
+        "Show files",
+        "Run linter",
+    ):
+        intent, _ = classify_task(prompt, mode="auto")
+        assert intent == "agent", f"Expected agent intent for {prompt!r}, got {intent}"
+
+    intent_casual, task_casual = classify_task("tell me a joke", mode="auto")
+    assert intent_casual == "chat"
+    assert task_casual == "routing"
+
+
+def test_non_image_pdf_with_diagram_remaps_to_planning() -> None:
+    """PDF attachments mentioning 'diagram' remap away from vision to planning."""
+    intent_pdf, task_pdf = classify_task(
+        "Summarize the architecture diagram",
+        mode="auto",
+        has_file=True,
+        file_path="system_overview.pdf",
+    )
+    assert intent_pdf == "agent"
+    assert task_pdf == "planning"
+
+    intent_png, task_png = classify_task(
+        "Summarize the architecture diagram",
+        mode="auto",
+        has_file=True,
+        file_path="system_overview.png",
+    )
+    assert intent_png == "agent"
+    assert task_png == "vision"

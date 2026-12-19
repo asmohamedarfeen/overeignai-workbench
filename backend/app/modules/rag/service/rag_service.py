@@ -231,7 +231,7 @@ class HybridRAGService:
         try:
             return await self._embedding_service.embed(texts, input_type=input_type)
         except TypeError as exc:
-            if "input_type" not in str(exc):
+            if "unexpected keyword argument 'input_type'" not in str(exc):
                 raise
             return await self._embedding_service.embed(texts)
 

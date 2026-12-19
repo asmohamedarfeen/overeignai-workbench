@@ -87,10 +87,25 @@ class SessionRepository:
                     model_id TEXT,
                     intent TEXT,
                     tool_calls_json TEXT NOT NULL,
+                    mode TEXT,
+                    models_used_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT,
                     created_at TEXT NOT NULL
                 )
                 """
             )
+            msg_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "mode" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN mode TEXT")
+            if "models_used_json" not in msg_cols:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN models_used_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "status" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN status TEXT")
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_messages_session_id
@@ -136,7 +151,8 @@ class SessionRepository:
 
             msg_rows = conn.execute(
                 """
-                SELECT id, session_id, role, content, model_id, intent, tool_calls_json, created_at
+                SELECT id, session_id, role, content, model_id, intent,
+                       tool_calls_json, mode, models_used_json, status, created_at
                 FROM messages
                 WHERE session_id = ?
                 ORDER BY created_at ASC, rowid ASC
@@ -144,22 +160,7 @@ class SessionRepository:
                 (session_id,),
             ).fetchall()
 
-        messages: list[SessionMessageRecord] = []
-        for msg in msg_rows:
-            raw_tools = json.loads(msg["tool_calls_json"] or "[]")
-            parsed_tools = [ToolCallRecord.model_validate(item) for item in raw_tools]
-            messages.append(
-                SessionMessageRecord(
-                    id=msg["id"],
-                    session_id=msg["session_id"],
-                    role=cast(Literal["user", "assistant"], msg["role"]),
-                    content=msg["content"],
-                    model_id=msg["model_id"],
-                    intent=cast(IntentKind | None, msg["intent"]),
-                    tool_calls=parsed_tools,
-                    created_at=msg["created_at"],
-                )
-            )
+        messages = [self._row_to_message_record(msg) for msg in msg_rows]
 
         return SessionDetail(
             id=row["id"],
@@ -201,6 +202,27 @@ class SessionRepository:
             cursor = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             return cursor.rowcount > 0
 
+    @staticmethod
+    def _row_to_message_record(msg: sqlite3.Row) -> SessionMessageRecord:
+        """Convert a SQLite messages row into a :class:`SessionMessageRecord`."""
+        raw_tools = json.loads(msg["tool_calls_json"] or "[]")
+        parsed_tools = [ToolCallRecord.model_validate(item) for item in raw_tools]
+        raw_models = json.loads(msg["models_used_json"] or "[]")
+        parsed_models = [str(m) for m in raw_models]
+        return SessionMessageRecord(
+            id=msg["id"],
+            session_id=msg["session_id"],
+            role=cast(Literal["user", "assistant"], msg["role"]),
+            content=msg["content"],
+            model_id=msg["model_id"],
+            intent=cast(IntentKind | None, msg["intent"]),
+            tool_calls=parsed_tools,
+            mode=cast(AgentMode | None, msg["mode"]),
+            models_used=parsed_models,
+            status=msg["status"],
+            created_at=msg["created_at"],
+        )
+
     def append_message(
         self,
         session_id: str,
@@ -209,21 +231,40 @@ class SessionRepository:
         model_id: str | None = None,
         intent: IntentKind | None = None,
         tool_calls: list[ToolCallRecord] | None = None,
+        mode: AgentMode | None = None,
+        models_used: list[str] | None = None,
+        status: str | None = None,
     ) -> SessionMessageRecord:
         """Append a message to an existing session and bump ``updated_at``."""
         msg_id = uuid4().hex
         now = _utc_now_iso()
-        serialized_tools = json.dumps([tc.model_dump() for tc in (tool_calls or [])])
+        saved_tools = list(tool_calls or [])
+        saved_models = list(models_used or [])
+        serialized_tools = json.dumps([tc.model_dump() for tc in saved_tools])
+        serialized_models = json.dumps(saved_models)
 
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO messages (
-                    id, session_id, role, content, model_id, intent, tool_calls_json, created_at
+                    id, session_id, role, content, model_id, intent,
+                    tool_calls_json, mode, models_used_json, status, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (msg_id, session_id, role, content, model_id, intent, serialized_tools, now),
+                (
+                    msg_id,
+                    session_id,
+                    role,
+                    content,
+                    model_id,
+                    intent,
+                    serialized_tools,
+                    mode,
+                    serialized_models,
+                    status,
+                    now,
+                ),
             )
             conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?",
@@ -237,7 +278,10 @@ class SessionRepository:
             content=content,
             model_id=model_id,
             intent=intent,
-            tool_calls=list(tool_calls or []),
+            tool_calls=saved_tools,
+            mode=mode,
+            models_used=saved_models,
+            status=status,
             created_at=now,
         )
 
@@ -296,7 +340,8 @@ class SessionRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, session_id, role, content, model_id, intent, tool_calls_json, created_at
+                SELECT id, session_id, role, content, model_id, intent,
+                       tool_calls_json, mode, models_used_json, status, created_at
                 FROM messages
                 WHERE session_id = ?
                   AND (content LIKE ? ESCAPE '\\' OR tool_calls_json LIKE ? ESCAPE '\\')
@@ -306,23 +351,7 @@ class SessionRepository:
                 (session_id, pattern, pattern, safe_limit),
             ).fetchall()
 
-        results: list[SessionMessageRecord] = []
-        for msg in rows:
-            raw_tools = json.loads(msg["tool_calls_json"] or "[]")
-            parsed_tools = [ToolCallRecord.model_validate(item) for item in raw_tools]
-            results.append(
-                SessionMessageRecord(
-                    id=msg["id"],
-                    session_id=msg["session_id"],
-                    role=cast(Literal["user", "assistant"], msg["role"]),
-                    content=msg["content"],
-                    model_id=msg["model_id"],
-                    intent=cast(IntentKind | None, msg["intent"]),
-                    tool_calls=parsed_tools,
-                    created_at=msg["created_at"],
-                )
-            )
-        return results
+        return [self._row_to_message_record(msg) for msg in rows]
 
 
 def compact_history_summary(

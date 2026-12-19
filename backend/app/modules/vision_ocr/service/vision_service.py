@@ -133,7 +133,7 @@ class VisionService:
         }
         if num_ctx:
             payload["options"] = {"num_ctx": int(num_ctx)}
-        if selected_model.startswith("qwen3.5"):
+        if selected_model.startswith("qwen3"):
             payload["reasoning_effort"] = "none"
 
         async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:

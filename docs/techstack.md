@@ -26,8 +26,8 @@ This document locks in the approved technology stack for **SovereignAI Workbench
   - Runtime controls: `OLLAMA_MAX_LOADED_MODELS=2`, `OLLAMA_KEEP_ALIVE=5m`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`
 - **Enterprise GPU Server (Scale-Up):** **vLLM** (drop-in OpenAI-compatible swap via `models/registry/models.yaml`, zero FastAPI code changes)
 - **Model Strategy:** Hybrid Resident + Fast On-Demand Swap (see [models.md](./models.md))
-  - *Always Resident:* `qwen3:4b` (`Q4_K_M`), `nomic-embed-text` (or `bge-m3`), `PaddleOCR`
-  - *On-Demand Specialists:* `qwen3:8b` / `14B` (`Q4_K_M`), `qwen2.5-coder:7b` (`Q4_K_M`), `qwen2.5vl:7b` (`Q4_K_M`)
+  - *Always Resident:* `qwen3.5:4b` (`Q4_K_M`), `nomic-embed-text`, `paddleocr` (PaddleOCR PP-OCRv4/v6)
+  - *On-Demand Specialists:* `qwen3.5:9b` (`Q4_K_M`, reasoning & vision), `qwen2.5-coder:7b` (`Q4_K_M`, tool-free coding specialist)
 
 ---
 
@@ -39,8 +39,8 @@ This document locks in the approved technology stack for **SovereignAI Workbench
 ---
 
 ## 5. Multimodal, OCR & Deliverable Generation
-- **OCR:** **PaddleOCR** (on-device extraction from scanned PDFs, handwritten notes, forms)
-- **Vision:** **Qwen2.5-VL 7B** (`qwen2.5vl:7b`) for P&IDs, technical drawings, and inspection photos
+- **OCR:** **PaddleOCR** (`paddleocr`, PP-OCRv4/v6) — on-device extraction from scanned PDFs, handwritten notes, forms
+- **Vision:** **Qwen3.5 9B** (`qwen3.5:9b`) for P&IDs, technical drawings, and inspection photos
 - **Deliverable Generators:**
   - Word (`.docx`): `python-docx`
   - PowerPoint (`.pptx`): `python-pptx`

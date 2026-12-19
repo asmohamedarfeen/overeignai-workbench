@@ -200,7 +200,8 @@ function isTaskResult(value: unknown): value is TaskResult {
     typeof candidate.task_id === "string" &&
     typeof candidate.status === "string" &&
     typeof candidate.final_output === "string" &&
-    Array.isArray(candidate.tool_calls)
+    Array.isArray(candidate.tool_calls) &&
+    Array.isArray(candidate.models_used)
   );
 }
 
@@ -275,6 +276,7 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
           nextModelsUsed = appendModelUsed(nextModelsUsed, startedModel);
         }
       } else if (event.event === "model_switched") {
+        const prevModelId = state.activeModelId;
         const fromModel = asString(event.data.from_model);
         const toModel = asString(event.data.to_model);
         const reason = asString(event.data.reason) ?? "";
@@ -290,7 +292,7 @@ function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): Workb
           nextModelSwitches = [
             ...nextModelSwitches,
             {
-              from_model: fromModel ?? nextModelId ?? "",
+              from_model: fromModel ?? prevModelId ?? "",
               to_model: toModel ?? nextModelId ?? "",
               reason,
               ...(role ? { role } : {}),
@@ -670,7 +672,11 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
               status: m.status,
               toolCalls: m.tool_calls ?? [],
               modelsUsed:
-                m.models_used ?? (m.model_id ? [m.model_id] : []),
+                m.models_used && m.models_used.length > 0
+                  ? m.models_used
+                  : m.model_id
+                    ? [m.model_id]
+                    : [],
             }));
             dispatch({
               type: "HYDRATE_THREAD_MESSAGES",

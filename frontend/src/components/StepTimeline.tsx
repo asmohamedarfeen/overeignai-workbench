@@ -58,9 +58,13 @@ function ToolCallRow({ call }: { call: ToolCallRecord }) {
   const isRunning = call.status === "running";
   const isBlocked = call.status === "blocked";
   const isFailed = call.status === "failed" || call.status === "error";
+  const isCompleted = call.status === "completed";
   const hasOutput = Boolean(call.output_summary?.trim());
   const hasArgs = Boolean(call.args && Object.keys(call.args).length > 0);
-  const hasMeta = Boolean(call.model_id) || typeof call.duration_ms === "number";
+  const hasMeta =
+    Boolean(call.model_id) ||
+    typeof call.duration_ms === "number" ||
+    Boolean(call.phase);
   const canExpand = hasOutput || hasArgs || hasMeta;
   const argsPreview = formatArgsPreview(call.args ?? {});
 
@@ -98,8 +102,10 @@ function ToolCallRow({ call }: { call: ToolCallRecord }) {
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
           ) : isFailed ? (
             <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-          ) : (
+          ) : isCompleted ? (
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          ) : (
+            <Clock className="h-3.5 w-3.5 shrink-0 text-slate-400" />
           )}
 
           <span

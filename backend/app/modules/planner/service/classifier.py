@@ -206,6 +206,18 @@ _AGENT_KEYWORDS: tuple[str, ...] = (
     "edit file",
     "write file",
     "create file",
+    "tests",
+    "run",
+    "edit",
+    "read",
+    "show",
+    "linter",
+    "lint",
+    "readme",
+    "config",
+    "git",
+    "diff",
+    "logs",
     # Session memory / recall
     "earlier conversation",
     "session history",
@@ -283,6 +295,8 @@ def classify_task(
 
     if mode in ("build", "plan") or effective_has_file or has_workspace:
         task_type, _ = router.classify_task(RouteRequest(prompt=prompt, has_image=has_image))
+        if file_path is not None and file_path.strip() and not has_image and task_type == "vision":
+            task_type = "planning"
         if mode == "plan" and task_type == "routing":
             task_type = "planning"
         return ("agent", task_type)

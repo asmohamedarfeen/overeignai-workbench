@@ -99,7 +99,8 @@ function isTaskResult(value: unknown): value is TaskResult {
     typeof c.task_id === "string" &&
     typeof c.status === "string" &&
     typeof c.final_output === "string" &&
-    Array.isArray(c.tool_calls)
+    Array.isArray(c.tool_calls) &&
+    Array.isArray(c.models_used)
   );
 }
 
@@ -161,6 +162,7 @@ function streamReducer(
           break;
         }
         case "model_switched": {
+          const prevModelId = state.activeModelId;
           const fromModel = asString(ev.data.from_model);
           const toModel = asString(ev.data.to_model);
           const reason = asString(ev.data.reason) ?? "";
@@ -176,7 +178,7 @@ function streamReducer(
             nextModelSwitches = [
               ...nextModelSwitches,
               {
-                from_model: fromModel ?? nextModelId ?? "",
+                from_model: fromModel ?? prevModelId ?? "",
                 to_model: toModel ?? nextModelId ?? "",
                 reason,
                 ...(role ? { role } : {}),
